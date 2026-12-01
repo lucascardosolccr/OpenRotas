@@ -1161,6 +1161,23 @@ def test_prov_definir_chaves_provedor(tmp_path, monkeypatch):
     # Vazio → nada gravado, ok=False (sem efeito colateral).
     assert prov.definir_chaves_provedor({})["ok"] is False
 
+def test_bundle_inclui_sede_oficial_ibge():
+    # PARIDADE OFFLINE (b): a base AUTORITATIVA de sede do IBGE (sedes_oficiais_ibge.csv) — a MESMA que a
+    # web usa para as coordenadas oficiais — precisa existir no repo E estar listada no bundle do desktop
+    # (launcher.spec). Sem ela no bundle, offline o desktop geocodificava diferente da web. Guarda contra
+    # regressão silenciosa do empacotamento.
+    import pathlib, csv as _csv
+    raiz = pathlib.Path(__file__).resolve().parents[2]
+    csv_path = raiz / "sedes_oficiais_ibge.csv"
+    assert csv_path.exists(), "sedes_oficiais_ibge.csv ausente do repositório"
+    with open(csv_path, encoding="utf-8") as f:
+        linhas = list(_csv.DictReader(f))
+    assert len(linhas) >= 5000                              # ~5.571 municípios
+    assert {"codigo_ibge", "lat", "lon"} <= set(linhas[0].keys())
+    float(linhas[0]["lat"]); float(linhas[0]["lon"])       # coordenadas parseáveis
+    spec = (raiz / "desktop" / "packaging" / "launcher.spec").read_text(encoding="utf-8")
+    assert "sedes_oficiais_ibge.csv" in spec               # empacotada no desktop (paridade offline)
+
 def test_prov_roteamento_local_ativo(tmp_path):
     assert prov.roteamento_local_ativo(conf={"osrm": {"mode": "off"}}) is False
     assert prov.roteamento_local_ativo(conf={"osrm": {}}) is False

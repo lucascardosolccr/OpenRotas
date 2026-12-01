@@ -201,6 +201,12 @@ _itens = [
     ".streamlit", "data", "ne_rivers_10m",
     "hidrografia_nacional.pkl.gz", "amazonia_fluvial.pkl.gz", "snirh_rios.csv",
     "Localidades_Brasil_shp.zip", "ne_10m_rivers_lake_centerlines.zip",
+    # [PARIDADE OFFLINE] base AUTORITATIVA da SEDE OFICIAL do IBGE (lat/lon por código, 5.571 munic.).
+    # O app a lê ao lado do streamlit_app.py (_carregar_sedes_oficiais) e sobrescreve as coordenadas da
+    # base com ela — é a MESMA fonte que a web usa. Sem este arquivo no bundle, OFFLINE o desktop perdia
+    # as coordenadas oficiais de sede e geocodificava diferente da web (distâncias/alocação divergentes).
+    "sedes_oficiais_ibge.csv",
+    "snirh_bacias.csv",   # base SNIRH de bacias (pequena) usada pelas telas hidrográficas
 ]
 for _it in _itens:
     _src = os.path.join(REPO_ROOT, _it)
