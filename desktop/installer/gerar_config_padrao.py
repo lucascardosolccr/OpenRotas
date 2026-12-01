@@ -82,6 +82,27 @@ def main() -> int:
     destino.write_bytes(_ofuscar(json.dumps(dados, ensure_ascii=False)))
     print("[config-padrao] Config padrão embutida gerada (%d chave(s): %s) em %s"
           % (len(dados), ", ".join(sorted(dados)), destino))
+
+    # [PARIDADE WEB] O Google é o provedor que, online, faz o desktop rotear como a web (vence muitos
+    # pares). Se o build é turnkey (tem Supabase) mas NÃO embutiu GOOGLE_MAPS_API_KEY, o instalador sai
+    # SEM Google — e online o resultado diverge da web silenciosamente. Avisa alto (log + resumo do
+    # build) para que o secret GOOGLE_MAPS_API_KEY seja configurado. Não é fatal (o app funciona; o
+    # usuário ainda pode colar a própria chave na Central de Dados).
+    tem_google = bool(dados.get("GOOGLE_MAPS_API_KEY"))
+    if tem_google:
+        _msg = "✅ Chave Google EMBUTIDA — online, o desktop roteia como a web."
+    else:
+        _msg = ("⚠️ GOOGLE_MAPS_API_KEY NÃO embutida: configure o secret GOOGLE_MAPS_API_KEY no "
+                "repositório, senão o desktop NÃO vai rotear como a web online (sem Google). "
+                "Alternativa p/ o usuário final: colar a própria chave na Central de Dados.")
+    print("[config-padrao] " + _msg)
+    _summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if _summary:
+        try:
+            with open(_summary, "a", encoding="utf-8") as _f:
+                _f.write("\n## Paridade de roteamento com a web\n- %s\n" % _msg)
+        except Exception:
+            pass
     return 0
 
 

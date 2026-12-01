@@ -3572,6 +3572,30 @@ def test_gerador_recusa_service_role(monkeypatch, tmp_path):
     monkeypatch.setenv("ORK_SUPABASE_ANON_KEY", "sb_secret_PERIGO")
     assert gen.main() == 2        # trava: nunca embutir secret/service_role
 
+def test_gerador_sinaliza_google_no_build(monkeypatch, tmp_path):
+    # Verificabilidade da chave Google no build (item a): o gerador avisa no resumo do build se o
+    # GOOGLE_MAPS_API_KEY foi embutido — sem ele, online o desktop NÃO roteia como a web.
+    import gerar_config_padrao as gen, pathlib
+    monkeypatch.setenv("ORK_SUPABASE_URL", "https://x.supabase.co")
+    monkeypatch.setenv("ORK_SUPABASE_ANON_KEY", "sb_publishable_ok")
+    ork = pathlib.Path(gen.__file__).resolve().parents[1] / "config" / "_config_padrao.ork"
+    try:
+        monkeypatch.delenv("ORK_GOOGLE_MAPS_API_KEY", raising=False)
+        sumfile = tmp_path / "sum.md"
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(sumfile))
+        assert gen.main() == 0
+        assert "NÃO embutida" in sumfile.read_text(encoding="utf-8")        # aviso quando ausente
+        monkeypatch.setenv("ORK_GOOGLE_MAPS_API_KEY", "AIzaTest")
+        sumfile2 = tmp_path / "sum2.md"
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(sumfile2))
+        assert gen.main() == 0
+        assert "EMBUTIDA" in sumfile2.read_text(encoding="utf-8")           # confirmação quando presente
+    finally:
+        try:
+            ork.unlink()
+        except Exception:
+            pass
+
 def test_gerador_mapeia_motor_dedicado():
     # Option A: o motor de rotas DEDICADO (acelera o lote) é embutível via secrets do build.
     import gerar_config_padrao as gen
