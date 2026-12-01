@@ -782,6 +782,13 @@ def main() -> int:
                          "sim" if _pv.get("osrm_local_no_ar") else "não",
                          "sim" if _pv.get("valhalla") else "não",
                          "sim" if _pv.get("graphhopper") else "não"))
+                try:
+                    _ver = (_prov.status_motor_rotas() or {}).get("motor_nativo_versao")
+                    if _ver:
+                        print("  Motor OSRM nativo local: %s (p/ km idêntico, deve casar com o OSRM da web)"
+                              % _ver)
+                except Exception:
+                    pass
                 print("  %s" % _pv.get("detalhe", ""))
             except Exception:
                 pass

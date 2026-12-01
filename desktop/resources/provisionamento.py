@@ -229,6 +229,11 @@ def status_motor_rotas(conf: dict | None = None) -> dict:
             out["motor_nativo_disponivel"] = bool(osrm_manager.motor_nativo_disponivel())
         except Exception:
             out["motor_nativo_disponivel"] = False
+        # Versão do motor OSRM nativo (p/ diagnosticar diferença de km com a web, que roda outro OSRM).
+        try:
+            out["motor_nativo_versao"] = osrm_manager.versao_motor_local() if out["motor_nativo_disponivel"] else None
+        except Exception:
+            out["motor_nativo_versao"] = None
         no_ar = False
         try:
             no_ar = bool(osrm_manager.health(url, timeout=3.0))

@@ -110,6 +110,21 @@ def test_resolver_off_nao_mexe_na_url():
     r = osrm.resolver({"mode": "off"})
     assert r.modo == "off" and r.url is None and r.ativo is False
 
+def test_versao_motor_local(monkeypatch):
+    # Sem binário embarcado → None (defensivo). Com binário, extrai a versão de `--version` (p/
+    # diagnosticar diferença de km com o OSRM da web). Cacheado por processo.
+    osrm._VERSAO_NATIVA_CACHE.clear()
+    monkeypatch.setattr(osrm, "_bin_osrm_routed", lambda: None)
+    assert osrm.versao_motor_local() is None
+    osrm._VERSAO_NATIVA_CACHE.clear()
+    monkeypatch.setattr(osrm, "_bin_osrm_routed", lambda: "/fake/osrm-routed")
+    import subprocess as _sp
+    class _R:
+        stdout = "osrm-routed v5.27.1\n"; stderr = ""
+    monkeypatch.setattr(_sp, "run", lambda *a, **k: _R())
+    assert osrm.versao_motor_local() == "v5.27.1"
+    osrm._VERSAO_NATIVA_CACHE.clear()
+
 def test_resolver_external_sem_servidor_nao_quebra():
     r = osrm.resolver({"mode": "external", "url": "http://127.0.0.1:5999"})
     assert r.modo == "external" and r.ativo is False and r.url is None  # fallback ao público

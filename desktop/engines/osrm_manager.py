@@ -191,6 +191,35 @@ def motor_nativo_disponivel() -> bool:
     return _bin_osrm_routed() is not None
 
 
+_VERSAO_NATIVA_CACHE = {}
+
+
+def versao_motor_local() -> str | None:
+    """Versão do motor OSRM NATIVO embarcado (ex.: 'v5.27.1'), via `osrm-routed --version`. Útil para
+    DIAGNOSTICAR diferenças sistemáticas de km entre o desktop (offline) e a web (que roda outro OSRM):
+    para km idêntico, a versão/algoritmo do OSRM local deve casar com a do OSRM da web. Cacheado por
+    processo (1 subprocess no máximo); None se não houver binário ou a chamada falhar. Nunca levanta."""
+    if "v" in _VERSAO_NATIVA_CACHE:
+        return _VERSAO_NATIVA_CACHE["v"]
+    ver = None
+    try:
+        exe = _bin_osrm_routed()
+        if exe:
+            import subprocess, re
+            r = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=10)
+            _txt = (r.stdout or "") + "\n" + (r.stderr or "")
+            # a saída traz algo como 'v5.27.1' ou '5.27.1'; extrai o 1º número de versão.
+            _m = re.search(r"v?\d+\.\d+(?:\.\d+)?", _txt)
+            if _m:
+                ver = _m.group(0)
+                if not ver.startswith("v"):
+                    ver = "v" + ver
+    except Exception:
+        ver = None
+    _VERSAO_NATIVA_CACHE["v"] = ver
+    return ver
+
+
 def _encerrar_processo(proc) -> None:
     """Encerra um processo filho (terminate → wait → kill) de forma 100% defensiva."""
     if proc is None:

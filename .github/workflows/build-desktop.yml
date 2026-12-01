@@ -104,7 +104,10 @@ jobs:
           OSRM_BIN_TAG: ${{ github.event.inputs.osrm_bin_tag }}
         run: |
           $ErrorActionPreference = "Stop"
-          $tag = if ($env:OSRM_BIN_TAG) { $env:OSRM_BIN_TAG } else { "v6.0.0" }
+          # Fallback DEVE casar com a versão do grafo (build-osrm-graph usa v5.27.1): um binário v6.x
+          # NÃO carrega um grafo 5.x (formato MLD incompatível entre majors) → motor nativo não sobe e o
+          # desktop cai no OSRM público/estimativa. Alinhado ao default do input osrm_bin_tag (v5.27.1).
+          $tag = if ($env:OSRM_BIN_TAG) { $env:OSRM_BIN_TAG } else { "v5.27.1" }
           $hdr = @{ "User-Agent" = "OpenRotas-Build"; "Accept" = "application/vnd.github+json" }
           if ($env:GH_TOKEN) { $hdr["Authorization"] = "Bearer $env:GH_TOKEN" }
           Write-Host "Buscando release $tag de e-kotov/osrm-binaries"
