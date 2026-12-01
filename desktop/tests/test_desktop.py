@@ -2430,6 +2430,7 @@ def test_osrm_table_fatiado_chunka_e_reassembla(monkeypatch):
     # DEVEM ser fatiadas em blocos, senão a chamada falha e TUDO cai no geodésico. Verifica que
     # _osrm_table_fatiado fatia (nenhum bloco acima do teto) e reassembla a matriz src×dst completa.
     from geo import matriz_od
+    matriz_od.limpar_cache_osrm()
     chamadas = []
     def _fake_bloco(pts_src, pts_dst, url, timeout=25):
         chamadas.append((len(pts_src), len(pts_dst)))
@@ -2447,6 +2448,7 @@ def test_osrm_table_fatiado_bloco_falho_cai_em_none_por_celula(monkeypatch):
     # Se um bloco falha (None) mas outros respondem, a matriz NÃO é descartada: as células do bloco
     # falho ficam None (o chamador as completa com a estimativa) e as demais trazem a rota real.
     from geo import matriz_od
+    matriz_od.limpar_cache_osrm()
     def _fake_bloco(pts_src, pts_dst, url, timeout=25):
         if any(do >= 45.0 for (do, da) in pts_dst):     # bloco dos destinos ≥45 "cai"
             return None
@@ -2463,6 +2465,7 @@ def test_centro_matriz_cd_fatia_so_cand_x_dest(monkeypatch):
     # cand×dest. Verifica que a origem de cada bloco é SEMPRE os candidatos (nunca destinos) e que todos
     # os destinos são cobertos uma vez, e que reassembla certo.
     from geo import centro_otimo as co, matriz_od
+    matriz_od.limpar_cache_osrm()
     chamadas = []
     def _fake_bloco(pts_src, pts_dst, url, timeout=25):
         chamadas.append((len(pts_src), len(pts_dst)))
@@ -2475,6 +2478,45 @@ def test_centro_matriz_cd_fatia_so_cand_x_dest(monkeypatch):
     assert D[2][50] == (1000.0 + 50) - 2.0             # reassemblado certo
     assert all(s == 3 for (s, d) in chamadas)          # origem = candidatos SEMPRE (nunca os destinos)
     assert sum(d for (s, d) in chamadas) == 120        # cobre todos os destinos exatamente uma vez
+
+def test_osrm_teto_autoconfiguravel_em_toobig(monkeypatch):
+    # [TETO AUTOCONFIGURÁVEL] Se o servidor OSRM tem max-table-size menor que o padrão, o 1º bloco grande
+    # responde TooBig; o fatiador APRENDE o teto real e re-fatia com blocos menores até dar certo — em vez
+    # de desistir e cair no geodésico. Simula um servidor com teto 40.
+    from geo import matriz_od
+    matriz_od.limpar_cache_osrm()
+    SERVER_MAX = 40
+    def _fake_bloco(pts_src, pts_dst, url, timeout=25):
+        if len(pts_src) + len(pts_dst) > SERVER_MAX:
+            matriz_od._registrar_toobig(url, SERVER_MAX)   # simula a resposta TooBig do OSRM
+            return None
+        return [[1.0 for _ in pts_dst] for _ in pts_src]
+    monkeypatch.setattr(matriz_od, "_osrm_table_bloco", _fake_bloco)
+    src = [(float(i), 0.0) for i in range(30)]
+    dst = [(0.0, float(j)) for j in range(30)]
+    M = matriz_od._osrm_table_fatiado(src, dst, "http://auto", max_coords=90)   # pede 90 (→ bloco 60>40)
+    assert M is not None and len(M) == 30 and all(len(r) == 30 for r in M)
+    assert all(all(v == 1.0 for v in r) for r in M)    # sucesso TOTAL após o auto-ajuste do teto
+    assert matriz_od._max_coords_efetivo("http://auto", 90) <= SERVER_MAX   # aprendeu o teto do servidor
+
+def test_osrm_cache_de_blocos_reusa(monkeypatch):
+    # [CACHE] Estudos repetidos usam as mesmas sedes (coords fixas): um bloco já roteado não é re-consultado.
+    from geo import matriz_od
+    matriz_od.limpar_cache_osrm()
+    chamadas = []
+    def _fake_bloco(pts_src, pts_dst, url, timeout=25):
+        chamadas.append(1)
+        return [[9.0 for _ in pts_dst] for _ in pts_src]
+    monkeypatch.setattr(matriz_od, "_osrm_table_bloco", _fake_bloco)
+    src = [(1.0, 2.0)]
+    dst = [(3.0, 4.0), (5.0, 6.0)]
+    a = matriz_od._osrm_table_fatiado(src, dst, "http://c", max_coords=90)
+    b = matriz_od._osrm_table_fatiado(src, dst, "http://c", max_coords=90)   # idêntico → vem do cache
+    assert a == b == [[9.0, 9.0]]
+    assert sum(chamadas) == 1                           # 2ª rodada: 0 chamadas novas (100% cache)
+    # coord diferente → NÃO é cache (consulta de novo)
+    matriz_od._osrm_table_fatiado([(1.0, 2.0)], [(7.0, 8.0)], "http://c", max_coords=90)
+    assert sum(chamadas) == 2
 
 def test_matriz_calcular_estimado():
     # [PARIDADE-WEB] Sem OSRM, a matriz vira ESTIMATIVA rodoviária (linha reta × sinuosidade), como o web;

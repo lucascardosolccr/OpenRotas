@@ -81,21 +81,87 @@ def _resolver_ponto(tok, reg):
         return {"ok": False, "consulta": str(tok), "detalhe": "erro"}
 
 
-# OSRM /table limita o nº de coordenadas por chamada (max-table-size ~100) e a URL tem limite de
-# tamanho — então matrizes grandes DEVEM ser fatiadas em blocos, senão a chamada falha e TODA a matriz
-# cai no geodésico. _MAX_COORDS é o teto de coords por chamada (src+dst); _OSRM_WORKERS paraleliza os
-# blocos (o motor LOCAL aguenta concorrência — extrai desempenho sem estourar o público).
+import threading as _threading
+
+# OSRM /table limita o nº de coordenadas por chamada (max-table-size, ~100 por padrão) e a URL tem
+# limite de tamanho — então matrizes grandes DEVEM ser fatiadas em blocos, senão a chamada falha e TODA
+# a matriz cai no geodésico. _MAX_COORDS é o teto PADRÃO de coords por chamada (src+dst); _OSRM_WORKERS
+# paraleliza os blocos (o motor LOCAL aguenta concorrência — extrai desempenho sem estourar o público).
 _MAX_COORDS = 90
 _OSRM_WORKERS = 6
+
+# [TETO AUTOCONFIGURÁVEL] Servidores OSRM podem ter max-table-size menor (ou maior) que o padrão. Em vez
+# de chutar, APRENDEMOS o teto real: quando o /table responde TooBig, extraímos o limite da mensagem (ou
+# reduzimos pela metade) e cacheamos por URL; o fatiador re-fatia com o teto aprendido. OSRM_MAX_TABLE no
+# ambiente sobrepõe. _OSRM_MAX_APRENDIDO: url_norm -> teto aprendido.
+_OSRM_MAX_APRENDIDO = {}
+_OSRM_MAX_LOCK = _threading.Lock()
+
+# [CACHE DE BLOCOS] Estudos repetidos usam as MESMAS sedes (coords fixas) — então memorizamos cada bloco
+# /table bem-sucedido por (url, coords arredondadas src, coords arredondadas dst). Entre estudos (e entre
+# candidatos que compartilham destinos), reaproveita sem re-consultar o OSRM. Só sucessos são cacheados
+# (falha de rede/TooBig nunca). Limitado para não crescer sem fim. limpar_cache_osrm() zera tudo.
+_OSRM_BLOCO_CACHE = {}
+_OSRM_BLOCO_CACHE_MAX = 4000
+_OSRM_BLOCO_LOCK = _threading.Lock()
+
+
+def _url_norm(url) -> str:
+    return (url or "").rstrip("/")
+
+
+def limpar_cache_osrm():
+    """Zera o cache de blocos /table e os tetos aprendidos. Útil se o grafo OSRM for reconstruído na
+    mesma sessão (processo longo do desktop) — evita servir distância de um grafo antigo."""
+    with _OSRM_BLOCO_LOCK:
+        _OSRM_BLOCO_CACHE.clear()
+    with _OSRM_MAX_LOCK:
+        _OSRM_MAX_APRENDIDO.clear()
+
+
+def _max_coords_efetivo(url, pedido=None) -> int:
+    """Teto de coords por chamada para esta URL: o valor APRENDIDO (de um TooBig anterior), senão
+    OSRM_MAX_TABLE do ambiente, senão o `pedido`/padrão. Nunca abaixo de 4."""
+    import os as _os
+    pedido = int(pedido or _MAX_COORDS)
+    u = _url_norm(url)
+    with _OSRM_MAX_LOCK:
+        apr = _OSRM_MAX_APRENDIDO.get(u)
+    if apr:
+        return max(4, min(pedido, int(apr)))
+    env = _os.environ.get("OSRM_MAX_TABLE")
+    if env:
+        try:
+            return max(4, min(pedido, int(float(env))))
+        except Exception:
+            pass
+    return max(4, pedido)
+
+
+def _registrar_toobig(url, limite=None) -> int:
+    """Aprende um teto menor para esta URL após um TooBig. Com `limite` (extraído da mensagem do OSRM)
+    usa-o; sem número confiável, reduz pela metade a partir do teto atual. Só diminui, nunca aumenta."""
+    u = _url_norm(url)
+    with _OSRM_MAX_LOCK:
+        atual = _OSRM_MAX_APRENDIDO.get(u)
+        if limite and int(limite) >= 4:
+            novo = int(limite)
+        else:
+            novo = max(4, (atual or _MAX_COORDS) // 2)
+        if atual is None or novo < atual:
+            _OSRM_MAX_APRENDIDO[u] = novo
+        return _OSRM_MAX_APRENDIDO[u]
 
 
 def _osrm_table_bloco(pts_src, pts_dst, url, timeout=25):
     """Submatriz RODOVIÁRIA (km) src×dst via OSRM /table com sources/destinations (uma chamada). Cada
-    célula é km ou None (par sem rota). None (a submatriz toda) em falha. pts_* = [(lon,lat),...].
-    Nunca levanta."""
+    célula é km ou None (par sem rota). None (a submatriz toda) em falha. Em TooBig, aprende o teto real
+    do servidor (_registrar_toobig) e devolve None. pts_* = [(lon,lat),...]. Nunca levanta."""
     try:
         import json
+        import re
         import urllib.request
+        import urllib.error
         allpts = list(pts_src) + list(pts_dst)
         ns, nd = len(pts_src), len(pts_dst)
         if ns == 0 or nd == 0:
@@ -104,11 +170,26 @@ def _osrm_table_bloco(pts_src, pts_dst, url, timeout=25):
         src_idx = ";".join(str(i) for i in range(ns))
         dst_idx = ";".join(str(ns + j) for j in range(nd))
         full = ("%s/table/v1/driving/%s?annotations=distance&sources=%s&destinations=%s"
-                % (url.rstrip("/"), coords, src_idx, dst_idx))
+                % (_url_norm(url), coords, src_idx, dst_idx))
         req = urllib.request.Request(full, headers={"User-Agent": "OpenRotas-Desktop"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            d = json.loads(r.read().decode("utf-8", "replace"))
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                corpo = r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as he:                 # OSRM manda 400 em TooBig
+            corpo = ""
+            try:
+                corpo = he.read().decode("utf-8", "replace")
+            except Exception:
+                corpo = ""
+            if "toobig" in corpo.lower() or he.code == 400:
+                m = re.search(r"maximum[^0-9]*(\d+)", corpo, re.I) or re.search(r"(\d{2,})", corpo)
+                _registrar_toobig(url, int(m.group(1)) if m else None)
+            return None
+        d = json.loads(corpo)
         if str(d.get("code")) != "Ok" or not d.get("distances"):
+            if "toobig" in corpo.lower():                    # alguns servidores respondem 200+code
+                m = re.search(r"maximum[^0-9]*(\d+)", corpo, re.I) or re.search(r"(\d{2,})", corpo)
+                _registrar_toobig(url, int(m.group(1)) if m else None)
             return None
         return [[(v / 1000.0 if v is not None else None) for v in linha] for linha in d["distances"]]
     except Exception:
@@ -116,17 +197,41 @@ def _osrm_table_bloco(pts_src, pts_dst, url, timeout=25):
         return None
 
 
-def _osrm_table_fatiado(src_pts, dst_pts, url, timeout=25, max_coords=_MAX_COORDS):
-    """Matriz RODOVIÁRIA src×dst (km) via OSRM /table, FATIADA em blocos (≤ max_coords coords por
-    chamada) e paralelizada. Reassembla a matriz completa, preservando None por célula (par sem rota).
-    None só em falha TOTAL (nenhum bloco respondeu). Respeita OPENROTAS_NO_NET. Nunca levanta. É o que
-    permite usar o OSRM real em estudos GRANDES (muitos destinos), em vez de cair no geodésico."""
-    import os as _os
-    if _os.environ.get("OPENROTAS_NO_NET") or not url:
-        return None
+def _chave_bloco(pts_src, pts_dst, url):
+    """Chave de cache de um bloco: URL + coords arredondadas (~1 m). Sedes repetidas → mesma chave."""
+    def _r(p):
+        return (round(float(p[0]), 5), round(float(p[1]), 5))
+    return (_url_norm(url), tuple(_r(p) for p in pts_src), tuple(_r(p) for p in pts_dst))
+
+
+def _bloco_cacheado(pts_src, pts_dst, url, timeout=25):
+    """_osrm_table_bloco com cache por coords. Reaproveita blocos já roteados (entre estudos / entre
+    candidatos com destinos em comum). Só cacheia sucesso. Cópia defensiva na entrada e na saída."""
+    chave = None
+    try:
+        chave = _chave_bloco(pts_src, pts_dst, url)
+        with _OSRM_BLOCO_LOCK:
+            hit = _OSRM_BLOCO_CACHE.get(chave)
+        if hit is not None:
+            return [list(r) for r in hit]
+    except Exception:
+        chave = None
+    sub = _osrm_table_bloco(pts_src, pts_dst, url, timeout)
+    if sub is not None and chave is not None:
+        try:
+            with _OSRM_BLOCO_LOCK:
+                if len(_OSRM_BLOCO_CACHE) >= _OSRM_BLOCO_CACHE_MAX:
+                    _OSRM_BLOCO_CACHE.pop(next(iter(_OSRM_BLOCO_CACHE)))   # FIFO aproximado
+                _OSRM_BLOCO_CACHE[chave] = [list(r) for r in sub]
+        except Exception:
+            pass
+    return sub
+
+
+def _fatiar_uma_vez(src_pts, dst_pts, url, timeout, max_coords):
+    """Uma passada: fatia src×dst em blocos ≤ max_coords e roda (paralelo). Reassembla preservando None
+    por célula. None só em falha TOTAL. Usa o cache de blocos."""
     ns, nd = len(src_pts), len(dst_pts)
-    if ns == 0 or nd == 0:
-        return None
     b = max(1, int(max_coords) // 2)                 # ≤ b src + ≤ b dst por chamada
     blocos = [(i0, j0) for i0 in range(0, ns, b) for j0 in range(0, nd, b)]
     out = [[None] * nd for _ in range(ns)]
@@ -134,7 +239,7 @@ def _osrm_table_fatiado(src_pts, dst_pts, url, timeout=25, max_coords=_MAX_COORD
 
     def _rodar(ij):
         i0, j0 = ij
-        return ij, _osrm_table_bloco(src_pts[i0:i0 + b], dst_pts[j0:j0 + b], url, timeout)
+        return ij, _bloco_cacheado(src_pts[i0:i0 + b], dst_pts[j0:j0 + b], url, timeout)
     try:
         if len(blocos) == 1:
             resultados = [_rodar(blocos[0])]
@@ -143,8 +248,7 @@ def _osrm_table_fatiado(src_pts, dst_pts, url, timeout=25, max_coords=_MAX_COORD
             with ThreadPoolExecutor(max_workers=min(_OSRM_WORKERS, len(blocos))) as ex:
                 resultados = list(ex.map(_rodar, blocos))
     except Exception:
-        # fallback serial se o pool falhar por qualquer motivo
-        resultados = [_rodar(ij) for ij in blocos]
+        resultados = [_rodar(ij) for ij in blocos]   # fallback serial se o pool falhar
     for (i0, j0), sub in resultados:
         if sub is None:
             continue
@@ -156,9 +260,29 @@ def _osrm_table_fatiado(src_pts, dst_pts, url, timeout=25, max_coords=_MAX_COORD
     return out if algum else None
 
 
+def _osrm_table_fatiado(src_pts, dst_pts, url, timeout=25, max_coords=_MAX_COORDS):
+    """Matriz RODOVIÁRIA src×dst (km) via OSRM /table, FATIADA em blocos e paralelizada, com teto
+    AUTOCONFIGURÁVEL: se o servidor responder TooBig, aprende o teto real e re-fatia com ele. Reassembla
+    preservando None por célula (par sem rota). None só em falha TOTAL (rede). Respeita OPENROTAS_NO_NET.
+    Nunca levanta. É o que permite usar o OSRM real em estudos GRANDES, em vez de cair no geodésico."""
+    import os as _os
+    if _os.environ.get("OPENROTAS_NO_NET") or not url:
+        return None
+    ns, nd = len(src_pts), len(dst_pts)
+    if ns == 0 or nd == 0:
+        return None
+    for _tent in range(5):
+        mc = _max_coords_efetivo(url, max_coords)
+        res = _fatiar_uma_vez(src_pts, dst_pts, url, timeout, mc)
+        if _max_coords_efetivo(url, max_coords) < mc:
+            continue                                 # TooBig aprendido → re-fatia com teto menor
+        return res                                   # matriz (ok/parcial) ou None (falha de rede)
+    return _fatiar_uma_vez(src_pts, dst_pts, url, timeout, _max_coords_efetivo(url, max_coords))
+
+
 def _matriz_osrm(lons, lats, url, timeout=25):
-    """Matriz RODOVIÁRIA NxN completa (km) via OSRM /table, fatiada/paralela quando há muitos pontos.
-    None em falha total; None por célula sem rota. Respeita OPENROTAS_NO_NET. Nunca levanta."""
+    """Matriz RODOVIÁRIA NxN completa (km) via OSRM /table, fatiada/paralela/cacheada quando há muitos
+    pontos. None em falha total; None por célula sem rota. Respeita OPENROTAS_NO_NET. Nunca levanta."""
     pts = list(zip(lons, lats))
     return _osrm_table_fatiado(pts, pts, url, timeout=timeout)
 
