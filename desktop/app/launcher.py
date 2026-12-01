@@ -768,6 +768,22 @@ def main() -> int:
         try:
             from geo import dossie_rota
             print(dossie_rota.render_diagnostico_roteamento(dossie_rota.diagnostico_roteamento()))
+            # PARIDADE COM A WEB: quais provedores participam (o Google é o fator decisivo). Mostra
+            # por que o resultado pode diferir da web e o que fazer para igualar.
+            try:
+                from resources import provisionamento as _prov
+                _pv = _prov.status_provedores()
+                _rot = {"completa": "✓ COMPLETA", "parcial": "~ PARCIAL", "estimado": "! ESTIMADO"}
+                print("")
+                print("Paridade com a aplicação web: %s" % _rot.get(_pv.get("paridade_web"), "?"))
+                print("  Google: %s · OSRM local no ar: %s · Valhalla: %s · GraphHopper: %s"
+                      % ("sim" if _pv.get("google") else "não",
+                         "sim" if _pv.get("osrm_local_no_ar") else "não",
+                         "sim" if _pv.get("valhalla") else "não",
+                         "sim" if _pv.get("graphhopper") else "não"))
+                print("  %s" % _pv.get("detalhe", ""))
+            except Exception:
+                pass
             return 0
         except Exception as e:
             print("Diagnóstico de roteamento indisponível: %s" % e)
@@ -907,7 +923,13 @@ def main() -> int:
     if motor is not None:
         atexit.register(lambda: __import__("engines.osrm_manager", fromlist=["encerrar"]).encerrar(motor))
 
-    env = cfg.preparar_secrets_e_env(paths)
+    # O motor LOCAL (nativo/Docker) resolvido e NO AR tem prioridade no secrets.toml sobre o OSRM_URL
+    # remoto da config embutida — assim o app embarcado usa o motor que de fato está servindo (e, offline,
+    # não cai na linha reta por tentar um OSRM remoto morto). Se não há motor local no ar, passa None e o
+    # secrets.toml segue o OSRM_URL da config (dedicado/público), como antes.
+    _osrm_override = motor.url if (motor is not None and getattr(motor, "ativo", False)
+                                   and getattr(motor, "url", None)) else None
+    env = cfg.preparar_secrets_e_env(paths, osrm_url_override=_osrm_override)
 
     host, porta = "127.0.0.1", cfg.PORTA_LOCAL
     servidor = None

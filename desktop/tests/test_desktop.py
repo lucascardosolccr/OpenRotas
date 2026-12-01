@@ -85,6 +85,25 @@ def test_bootstrap_config_cria_do_exemplo(tmp_path, monkeypatch):
 def test_caminho_exemplo_config_existe():
     assert cfg._caminho_exemplo_config() is not None       # o exemplo embarcado é encontrável
 
+def test_preparar_secrets_osrm_local_tem_prioridade(tmp_path, monkeypatch):
+    # Correção do 'split-brain' OSRM: o app embarcado lê st.secrets['OSRM_URL'] do secrets.toml.
+    # Quando o launcher subiu o motor LOCAL (no ar), a URL dele deve VENCER o OSRM_URL remoto da
+    # config embutida — senão, offline, o remoto morto derruba a rota para a linha reta.
+    monkeypatch.setattr(cfg, "carregar_config_usuario",
+                        lambda: {"OSRM_URL": "https://remoto-dedicado.example.com", "GOOGLE_MAPS_API_KEY": "GKEY"})
+    monkeypatch.setattr(cfg, "app_root", lambda: tmp_path)
+    paths = {"cache": tmp_path / "cache"}
+    # motor local no ar → override vence
+    cfg.preparar_secrets_e_env(paths, osrm_url_override="http://127.0.0.1:5000")
+    sec = (tmp_path / ".streamlit" / "secrets.toml").read_text(encoding="utf-8")
+    assert 'OSRM_URL = "http://127.0.0.1:5000"' in sec
+    assert 'GOOGLE_MAPS_API_KEY = "GKEY"' in sec            # demais chaves (Google) preservadas
+    assert "remoto-dedicado" not in sec
+    # sem motor local → mantém o OSRM_URL da config (comportamento anterior, zero regressão)
+    cfg.preparar_secrets_e_env(paths, osrm_url_override=None)
+    sec2 = (tmp_path / ".streamlit" / "secrets.toml").read_text(encoding="utf-8")
+    assert 'OSRM_URL = "https://remoto-dedicado.example.com"' in sec2
+
 
 # ------------------------------- osrm_manager --------------------------------
 def test_resolver_off_nao_mexe_na_url():
@@ -1098,6 +1117,29 @@ def test_prov_status_motor_rotas_cai_no_publico(monkeypatch):
     assert st_on["usando_publico"] is True and "público" in st_on["detalhe"]
     # Sem motor local no ar, as ferramentas do desktop caem na ESTIMATIVA (não no OSRM público).
     assert "estim" in st_on["ferramentas_modo"].lower()
+
+def test_prov_status_provedores_paridade_web(monkeypatch):
+    # A paridade com a web é determinada por QUAIS provedores participam — e o fator decisivo é o
+    # Google. Sem motor local no ar (health=False):
+    _patch_health(monkeypatch, False)
+    # Com Google → paridade COMPLETA (online roteia como a web).
+    p_g = prov.status_provedores(conf={"GOOGLE_MAPS_API_KEY": "k", "osrm": {"mode": "off"}})
+    assert p_g["google"] is True and p_g["paridade_web"] == "completa"
+    # Sem Google e sem OSRM local → ESTIMADO (cai na sinuosidade); detalhe orienta a ação.
+    p_e = prov.status_provedores(conf={"osrm": {"mode": "off"}})
+    assert p_e["google"] is False and p_e["paridade_web"] == "estimado"
+    assert "GOOGLE_MAPS_API_KEY" in p_e["detalhe"] or "mapa do Brasil" in p_e["detalhe"]
+    # Detecta os demais provedores por presença de chave/URL.
+    p_v = prov.status_provedores(conf={"VALHALLA_URL": "http://v", "GRAPHHOPPER_API_KEY": "g",
+                                       "ORS_API_KEY": "o", "osrm": {"mode": "off"}})
+    assert p_v["valhalla"] is True and p_v["graphhopper"] is True and p_v["ors"] is True
+
+def test_prov_status_provedores_osrm_local_sem_google(monkeypatch):
+    # OSRM local no ar + sem Google → paridade PARCIAL (rota viária real, mas Google ausente).
+    _patch_health(monkeypatch, True)
+    p = prov.status_provedores(conf={"osrm": {"mode": "auto", "port": 5000}})
+    assert p["osrm_local_no_ar"] is True and p["google"] is False
+    assert p["paridade_web"] == "parcial" and "Google" in p["detalhe"]
 
 def test_prov_roteamento_local_ativo(tmp_path):
     assert prov.roteamento_local_ativo(conf={"osrm": {"mode": "off"}}) is False

@@ -279,18 +279,29 @@ def carregar_config_usuario() -> dict:
     return _mesclar_config(_defaults_embutidos(), usuario)
 
 
-def preparar_secrets_e_env(paths: dict) -> dict:
+def preparar_secrets_e_env(paths: dict, osrm_url_override: str | None = None) -> dict:
     """Escreve um .streamlit/secrets.toml LOCAL (ao lado do app) a partir da config do
     usuário, e devolve o dicionário de variáveis de ambiente para o processo do Streamlit.
 
     NÃO toca no app web: apenas popula st.secrets (SUPABASE_*, OSRM_URL…) que a app já lê.
-    Segredos ficam no perfil do usuário, nunca commitados (§42)."""
+    Segredos ficam no perfil do usuário, nunca commitados (§42).
+
+    `osrm_url_override`: a URL do motor OSRM que o launcher JÁ resolveu e validou (no ar) nesta
+    sessão — tipicamente o motor LOCAL (nativo/Docker) auto-iniciado. Tem PRIORIDADE sobre o
+    OSRM_URL da config embutida/usuário, porque é o motor que de fato está servindo agora. Sem ele
+    (motor local indisponível), cai no OSRM_URL da config (dedicado/público), como antes. Isto corrige
+    o 'split-brain' em que o launcher subia o motor local mas o app embarcado lia o OSRM remoto da
+    config do secrets.toml — e, offline, o remoto morto fazia a rota cair na linha reta (resultado
+    muito diferente do web)."""
     cfg = carregar_config_usuario()
     # 1) secrets.toml ao lado do streamlit_app.py (onde o Streamlit procura).
     linhas = []
     for chave in ("SUPABASE_URL", "SUPABASE_ANON_KEY", "OSRM_URL", "VALHALLA_URL",
                   "GRAPHHOPPER_URL", "ORS_API_KEY", "GRAPHHOPPER_API_KEY", "GOOGLE_MAPS_API_KEY", "APP_URL"):
-        val = cfg.get(chave) or os.environ.get(chave)
+        if chave == "OSRM_URL" and osrm_url_override:
+            val = osrm_url_override            # motor resolvido/no ar (local) — prioridade sobre a config
+        else:
+            val = cfg.get(chave) or os.environ.get(chave)
         if val:
             linhas.append('%s = "%s"' % (chave, str(val).replace('"', '\\"')))
     try:

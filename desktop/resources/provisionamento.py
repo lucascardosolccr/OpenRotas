@@ -257,6 +257,53 @@ def status_motor_rotas(conf: dict | None = None) -> dict:
     return out
 
 
+def status_provedores(conf: dict | None = None) -> dict:
+    """Quais PROVEDORES de rota participam nesta sessão — o que DETERMINA se o resultado bate com o da
+    aplicação WEB. O desktop roda o MESMO app da web; a diferença de resultado vem de QUAIS motores
+    respondem. O fator decisivo é o GOOGLE: na web ele participa e vence muitos pares; sem ele, as
+    distâncias (e a alocação que delas depende) podem divergir. Lê a config efetiva (embutida +
+    desktop.json do usuário) e o motor local AO VIVO. Só checa PRESENÇA das chaves (sem rede); o OSRM
+    local é pingado. Nunca levanta.
+
+    Devolve: {google, osrm_local_no_ar, osrm_url, valhalla, graphhopper, ors, paridade_web, detalhe}.
+    paridade_web ∈ {'completa','parcial','estimado'}."""
+    out = {"google": False, "osrm_local_no_ar": False, "osrm_url": "", "valhalla": False,
+           "graphhopper": False, "ors": False, "paridade_web": "estimado", "detalhe": ""}
+    try:
+        conf = conf if conf is not None else cfg.carregar_config_usuario()
+
+        def _tem(k):
+            return bool(str(conf.get(k) or os.environ.get(k) or "").strip())
+        out["google"] = _tem("GOOGLE_MAPS_API_KEY")
+        out["valhalla"] = _tem("VALHALLA_URL")
+        out["graphhopper"] = _tem("GRAPHHOPPER_URL") or _tem("GRAPHHOPPER_API_KEY")
+        out["ors"] = _tem("ORS_API_KEY")
+        _mot = status_motor_rotas(conf)
+        out["osrm_local_no_ar"] = bool(_mot.get("local_no_ar"))
+        out["osrm_url"] = _mot.get("url_local") or str(conf.get("OSRM_URL") or "")
+        # Veredito de paridade com a web (o que mais pesa é a participação do Google):
+        if out["google"]:
+            out["paridade_web"] = "completa"
+            out["detalhe"] = ("Google ATIVO — online, este desktop roteia como a web (Google + motor "
+                              "viário no consenso). Offline, o Google não responde e a rota vem do OSRM "
+                              "local%s." % (" (no ar)" if out["osrm_local_no_ar"] else
+                                            ", se o mapa do Brasil estiver instalado"))
+        elif out["osrm_local_no_ar"]:
+            out["paridade_web"] = "parcial"
+            out["detalhe"] = ("OSRM local no ar, mas SEM Google — distâncias viárias reais, porém podem "
+                              "diferir da web (o Google costuma vencer muitos pares). Para IGUALAR a web, "
+                              "adicione GOOGLE_MAPS_API_KEY nas configurações ou rode a versão online.")
+        else:
+            out["paridade_web"] = "estimado"
+            out["detalhe"] = ("SEM Google e SEM OSRM local no ar — as rotas caem na ESTIMATIVA de "
+                              "sinuosidade (reta × fator). Baixe o mapa do Brasil (Central de Dados) p/ "
+                              "roteamento viário local, e/ou adicione GOOGLE_MAPS_API_KEY, para aproximar "
+                              "da web.")
+    except Exception as e:
+        out["detalhe"] = "falha ao consultar provedores: %s" % e
+    return out
+
+
 def checar_atualizacao() -> dict:
     """Verifica se há uma versão NOVA do app publicada (app_update.verificar). Devolve
     {atual, remota, ha_atualizacao, url_instalador, disponivel, detalhe}. Nunca levanta —
