@@ -192,6 +192,19 @@ class _App:
         ttk.Button(lg2, text="Ativar roteamento local",
                    command=self._on_ativar_local).pack(side="left")
 
+        # ------------------------------------------------------------------ SEÇÃO: paridade com a web
+        chave = _secao("Igualar o resultado da web (online)",
+                       dica="Online, o Google Maps participa do consenso de rotas e costuma vencer muitos "
+                            "pares — é o que faz o resultado bater com a aplicação web. Cole sua chave do "
+                            "Google Maps para o desktop rotear igual à web quando houver internet.")
+        lc = _linha(chave)
+        ttk.Label(lc, text="Chave Google Maps:").pack(side="left")
+        self.ent_chave_google = ttk.Entry(lc, width=44, show="•")
+        self.ent_chave_google.pack(side="left", padx=6)
+        ttk.Button(lc, text="Salvar chave", command=self._on_salvar_chave_google).pack(side="left")
+        self.estado_chave = ttk.Label(chave, text="", justify="left", foreground="#5b6676")
+        self.estado_chave.pack(anchor="w", padx=12, pady=(2, 2))
+
         # ------------------------------------------------------------------ SEÇÃO: bases nacionais
         bases = _secao("Bases nacionais do Brasil",
                        dica="Municípios, hidrografia, rodovias e demais camadas que alimentam a "
@@ -551,6 +564,19 @@ class _App:
     def _on_ativar_local(self):
         r = prov.ativar_roteamento_local()
         self._set_status(r.get("detalhe", ""), "#1a7f4b" if r.get("ok") else "#b42318")
+
+    def _on_salvar_chave_google(self):
+        # Grava a chave do Google no desktop.json (frictionless) — online, iguala o resultado à web.
+        chave = self.ent_chave_google.get().strip()
+        if not chave:
+            self.estado_chave.config(text="Cole a chave do Google Maps antes de salvar.", foreground="#b42318")
+            return
+        r = prov.definir_chaves_provedor({"GOOGLE_MAPS_API_KEY": chave})
+        cor = "#1a7f4b" if r.get("ok") else "#b42318"
+        self.estado_chave.config(text=r.get("detalhe", ""), foreground=cor)
+        if r.get("ok"):
+            self.ent_chave_google.delete(0, "end")        # não deixa a chave visível na tela após salvar
+        self._set_status(r.get("detalhe", ""), cor)
 
     def _on_abrir(self):
         prov.abrir_pasta_dados()

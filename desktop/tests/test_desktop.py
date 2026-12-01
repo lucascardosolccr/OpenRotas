@@ -1141,6 +1141,26 @@ def test_prov_status_provedores_osrm_local_sem_google(monkeypatch):
     assert p["osrm_local_no_ar"] is True and p["google"] is False
     assert p["paridade_web"] == "parcial" and "Google" in p["detalhe"]
 
+def test_prov_definir_chaves_provedor(tmp_path, monkeypatch):
+    # Grava chave de provedor no desktop.json sem o usuário editar JSON (frictionless p/ paridade web).
+    monkeypatch.setattr(cfg, "user_data_dir", lambda: tmp_path)
+    import json as _json
+    r = prov.definir_chaves_provedor({"GOOGLE_MAPS_API_KEY": "AIzaTest", "graphhopper_url": "http://gh",
+                                      "FOO": "x"})
+    assert r["ok"] is True and "GOOGLE_MAPS_API_KEY" in r["definidas"] and "GRAPHHOPPER_URL" in r["definidas"]
+    assert "FOO" in r["ignoradas"]                       # chave não permitida é ignorada
+    saved = _json.loads((tmp_path / "config" / "desktop.json").read_text(encoding="utf-8"))
+    assert saved["GOOGLE_MAPS_API_KEY"] == "AIzaTest" and saved["GRAPHHOPPER_URL"] == "http://gh"
+    # Trava de segurança: recusa um valor que pareça segredo de servidor (service_role).
+    r2 = prov.definir_chaves_provedor({"GOOGLE_MAPS_API_KEY": "eyJ service_role zzz"})
+    assert r2["ok"] is False and "service_role" in r2["detalhe"]
+    # Preserva o que já existe e acrescenta a nova.
+    r3 = prov.definir_chaves_provedor({"ORS_API_KEY": "ors123"})
+    saved2 = _json.loads((tmp_path / "config" / "desktop.json").read_text(encoding="utf-8"))
+    assert r3["ok"] and saved2.get("GOOGLE_MAPS_API_KEY") == "AIzaTest" and saved2.get("ORS_API_KEY") == "ors123"
+    # Vazio → nada gravado, ok=False (sem efeito colateral).
+    assert prov.definir_chaves_provedor({})["ok"] is False
+
 def test_prov_roteamento_local_ativo(tmp_path):
     assert prov.roteamento_local_ativo(conf={"osrm": {"mode": "off"}}) is False
     assert prov.roteamento_local_ativo(conf={"osrm": {}}) is False

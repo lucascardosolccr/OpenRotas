@@ -411,7 +411,8 @@ _AJUDA = """OpenRotas Desktop — uso:
   OpenRotas.exe --central       abre a Central de Dados (baixar o Brasil inteiro com 1 clique)
   OpenRotas.exe --provisionar-grafo   baixa o grafo OSRM do Brasil (prepara o offline; sem Docker)
   OpenRotas.exe --benchmark     mede o OSRM local × público (evidência de desempenho, §9/§29)
-  OpenRotas.exe --status-roteamento   mostra o motor ativo e amostra reta × estimativa × OSRM real (§29)
+  OpenRotas.exe --status-roteamento   mostra o motor ativo, a amostra reta × estimativa × OSRM e a paridade com a web
+  OpenRotas.exe --chave-google SUA_CHAVE   grava a chave do Google Maps (online, iguala o resultado à web)
   OpenRotas.exe --telemetria    mostra o resumo do perfil de execução local (§42)
   OpenRotas.exe --versao        mostra a versão instalada
   OpenRotas.exe --help          esta ajuda
@@ -787,6 +788,30 @@ def main() -> int:
             return 0
         except Exception as e:
             print("Diagnóstico de roteamento indisponível: %s" % e)
+            return 1
+
+    # Define uma chave de PROVEDOR (Google/GraphHopper/Valhalla/ORS/OSRM) no desktop.json, sem editar
+    # JSON à mão — torna frictionless alcançar a paridade com a web (basta colar a chave do Google).
+    # Uso: --definir-chave NOME=VALOR [NOME=VALOR ...]  |  --chave-google VALOR
+    if ("--definir-chave" in sys.argv) or ("--chave-google" in sys.argv):
+        try:
+            from resources import provisionamento as _prov
+            _mapa = {}
+            _av = sys.argv[1:]
+            for _i, _a in enumerate(_av):
+                if _a == "--chave-google" and _i + 1 < len(_av):
+                    _mapa["GOOGLE_MAPS_API_KEY"] = _av[_i + 1]
+                elif _a == "--definir-chave" and _i + 1 < len(_av) and "=" in _av[_i + 1]:
+                    _k, _v = _av[_i + 1].split("=", 1)
+                    _mapa[_k.strip()] = _v.strip()
+            if not _mapa:
+                print("uso: --chave-google SUA_CHAVE   |   --definir-chave GOOGLE_MAPS_API_KEY=SUA_CHAVE")
+                return 2
+            _r = _prov.definir_chaves_provedor(_mapa)
+            print(_r.get("detalhe", ""))
+            return 0 if _r.get("ok") else 1
+        except Exception as e:
+            print("Não foi possível definir a chave: %s" % e)
             return 1
 
     # Modo TELEMETRIA ANA (§11/§35): inventário local + atualização incremental (--atualizar online). Sai.

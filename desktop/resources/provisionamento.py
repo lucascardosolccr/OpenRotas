@@ -270,6 +270,7 @@ def status_provedores(conf: dict | None = None) -> dict:
     out = {"google": False, "osrm_local_no_ar": False, "osrm_url": "", "valhalla": False,
            "graphhopper": False, "ors": False, "paridade_web": "estimado", "detalhe": ""}
     try:
+        cfg = _cfg()
         conf = conf if conf is not None else cfg.carregar_config_usuario()
 
         def _tem(k):
@@ -302,6 +303,65 @@ def status_provedores(conf: dict | None = None) -> dict:
     except Exception as e:
         out["detalhe"] = "falha ao consultar provedores: %s" % e
     return out
+
+
+# Chaves de provedor que o usuário pode definir pela UI/CLI (gravadas no desktop.json, lidas pelo app
+# via secrets.toml). SÓ chaves de provedor de rota/geocodificação — nunca segredos do Supabase.
+_CHAVES_PROVEDOR_PERMITIDAS = ("GOOGLE_MAPS_API_KEY", "GRAPHHOPPER_API_KEY", "GRAPHHOPPER_URL",
+                               "VALHALLA_URL", "ORS_API_KEY", "OSRM_URL")
+# Trava de segurança: nunca aceitar uma chave que PAREÇA um segredo de servidor (service_role).
+_PADROES_SECRET_PROIBIDOS = ("service_role", "sb_secret_", "supabase_service")
+
+
+def definir_chaves_provedor(mapa: dict) -> dict:
+    """Grava chaves de PROVEDOR de rota (Google, GraphHopper, Valhalla, ORS, OSRM) no desktop.json do
+    usuário, SEM ele editar JSON à mão — torna frictionless alcançar a paridade com a web (basta colar a
+    chave Google). Preserva o resto da config. Valida: só chaves permitidas; valor não-vazio; rejeita o
+    que parecer segredo de servidor (service_role). Devolve {ok, definidas:[...], ignoradas:[...],
+    detalhe}. Nunca levanta."""
+    out = {"ok": False, "definidas": [], "ignoradas": [], "detalhe": ""}
+    try:
+        limpa = {}
+        for k, v in (mapa or {}).items():
+            k = str(k or "").strip().upper()
+            v = str(v or "").strip()
+            if k not in _CHAVES_PROVEDOR_PERMITIDAS:
+                out["ignoradas"].append(k or "(vazio)")
+                continue
+            if not v:
+                out["ignoradas"].append(k)
+                continue
+            if any(p in v.lower() for p in _PADROES_SECRET_PROIBIDOS):
+                out["ignoradas"].append(k)
+                out["detalhe"] = ("recusei %s: parece um segredo de servidor (service_role) — nunca "
+                                  "coloque isso no cliente." % k)
+                continue
+            limpa[k] = v
+        if not limpa:
+            out["detalhe"] = out["detalhe"] or "nenhuma chave de provedor válida para gravar."
+            return out
+        cfg = _cfg()
+        destino = cfg.user_data_dir() / "config" / "desktop.json"
+        atual = {}
+        if destino.exists():
+            try:
+                atual = json.loads(destino.read_text(encoding="utf-8"))
+            except Exception:
+                atual = {}
+        atual.update(limpa)
+        destino.parent.mkdir(parents=True, exist_ok=True)
+        destino.write_text(json.dumps(atual, ensure_ascii=False, indent=2), encoding="utf-8")
+        out["ok"] = True
+        out["definidas"] = sorted(limpa.keys())
+        _tem_google = "GOOGLE_MAPS_API_KEY" in limpa
+        out["detalhe"] = ("Chave(s) gravada(s): %s. Reabra o app para aplicar."
+                          % ", ".join(out["definidas"])) + (
+            "  Com a chave Google, online o desktop passa a rotear como a web." if _tem_google else "")
+        return out
+    except Exception as e:
+        logger.warning("[PROV] falha ao gravar chave(s) de provedor.", exc_info=True)
+        out["detalhe"] = "erro: %s" % e
+        return out
 
 
 def checar_atualizacao() -> dict:
