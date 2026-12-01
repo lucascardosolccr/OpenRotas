@@ -203,22 +203,26 @@ def _combinar_osrm(reta, rod, fluv_c, fluv_d, estimar):
 
 
 def _matriz_osrm_cd(cand, dest, url):
-    """Matriz RODOVIÁRIA candidato×destino via OSRM /table completo (candidatos+destinos), fatiada.
-    None em falha/sem rede TOTAL. Preserva células None individuais (par sem rota: ilha/fluvial) — o
-    chamador as completa com a estimativa, em vez de descartar TODA a matriz real. Nunca levanta."""
+    """Matriz RODOVIÁRIA candidato×destino via OSRM /table, FATIADA só na dimensão certa (candidatos ×
+    bloco de destinos por chamada) e paralela. Antes mandava candidatos+destinos num /table NxN único:
+    acima de ~100 coords o OSRM recusava e a matriz INTEIRA caía no geodésico — num estudo nacional
+    (~5570 destinos) o OSRM real nunca era usado. Agora consulta só cand×dest em blocos, então o lote
+    nacional roda com distância rodoviária real. None em falha/sem rede TOTAL; preserva células None
+    (par sem rota: ilha/fluvial) p/ o chamador completar com a estimativa. Nunca levanta."""
     try:
         from geo import matriz_od
-        lons = [p["lon"] for p in cand] + [p["lon"] for p in dest]
-        lats = [p["lat"] for p in cand] + [p["lat"] for p in dest]
-        full = matriz_od._matriz_osrm(lons, lats, url)
-        if full is None:
+        src_pts = [(p["lon"], p["lat"]) for p in cand]
+        dst_pts = [(p["lon"], p["lat"]) for p in dest]
+        sub = matriz_od._osrm_table_fatiado(src_pts, dst_pts, url)
+        if sub is None:
             return None
         nc, nd = len(cand), len(dest)
         out = []
         for i in range(nc):
             row = []
+            linha = sub[i] if i < len(sub) else []
             for j in range(nd):
-                v = full[i][nc + j] if i < len(full) and (nc + j) < len(full[i]) else None
+                v = linha[j] if j < len(linha) else None
                 row.append(float(v) if v is not None else None)   # preserva None (sem rota nesse par)
             out.append(row)
         return out

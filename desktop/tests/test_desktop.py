@@ -2425,6 +2425,57 @@ def test_matriz_osrm_celula_sem_rota_cai_na_estimativa(monkeypatch):
     reta10 = float(isocronas._haversine_km(-43.20, -22.90, np.array([-46.63]), np.array([-23.55]))[0])
     assert r["matriz"][1][0] > reta10 * 1.1
 
+def test_osrm_table_fatiado_chunka_e_reassembla(monkeypatch):
+    # [DESEMPENHO/ESCALA] O /table do OSRM tem teto (~100 coords) e a URL tem limite — matrizes grandes
+    # DEVEM ser fatiadas em blocos, senão a chamada falha e TUDO cai no geodésico. Verifica que
+    # _osrm_table_fatiado fatia (nenhum bloco acima do teto) e reassembla a matriz src×dst completa.
+    from geo import matriz_od
+    chamadas = []
+    def _fake_bloco(pts_src, pts_dst, url, timeout=25):
+        chamadas.append((len(pts_src), len(pts_dst)))
+        return [[abs(so - do) + abs(sa - da) for (do, da) in pts_dst] for (so, sa) in pts_src]
+    monkeypatch.setattr(matriz_od, "_osrm_table_bloco", _fake_bloco)
+    src = [(float(i), 0.0) for i in range(5)]
+    dst = [(0.0, float(j)) for j in range(130)]        # 130 destinos → força o fatiamento
+    M = matriz_od._osrm_table_fatiado(src, dst, "http://x", max_coords=90)
+    assert M is not None and len(M) == 5 and all(len(r) == 130 for r in M)
+    assert M[3][100] == 3 + 100 and M[0][0] == 0       # reassemblado na posição certa
+    assert len(chamadas) > 1                            # fatiou de fato
+    assert all(s + d <= 90 for (s, d) in chamadas)      # nenhum bloco acima do teto (src+dst)
+
+def test_osrm_table_fatiado_bloco_falho_cai_em_none_por_celula(monkeypatch):
+    # Se um bloco falha (None) mas outros respondem, a matriz NÃO é descartada: as células do bloco
+    # falho ficam None (o chamador as completa com a estimativa) e as demais trazem a rota real.
+    from geo import matriz_od
+    def _fake_bloco(pts_src, pts_dst, url, timeout=25):
+        if any(do >= 45.0 for (do, da) in pts_dst):     # bloco dos destinos ≥45 "cai"
+            return None
+        return [[1.0 for _ in pts_dst] for _ in pts_src]
+    monkeypatch.setattr(matriz_od, "_osrm_table_bloco", _fake_bloco)
+    src = [(0.0, 0.0)]
+    dst = [(float(j), 0.0) for j in range(90)]
+    M = matriz_od._osrm_table_fatiado(src, dst, "http://x", max_coords=90)
+    assert M is not None and M[0][0] == 1.0 and M[0][80] is None   # real onde deu, None onde falhou
+
+def test_centro_matriz_cd_fatia_so_cand_x_dest(monkeypatch):
+    # [DESEMPENHO] centro-ótimo nacional: antes mandava candidatos+destinos num /table NxN único e, acima
+    # do teto, caía TUDO no geodésico (o OSRM real nunca era usado em ~5570 destinos). Agora fatia só
+    # cand×dest. Verifica que a origem de cada bloco é SEMPRE os candidatos (nunca destinos) e que todos
+    # os destinos são cobertos uma vez, e que reassembla certo.
+    from geo import centro_otimo as co, matriz_od
+    chamadas = []
+    def _fake_bloco(pts_src, pts_dst, url, timeout=25):
+        chamadas.append((len(pts_src), len(pts_dst)))
+        return [[(do - so) for (do, da) in pts_dst] for (so, sa) in pts_src]
+    monkeypatch.setattr(matriz_od, "_osrm_table_bloco", _fake_bloco)
+    cand = [{"nome": "C%d" % i, "lon": float(i), "lat": 0.0} for i in range(3)]
+    dest = [{"nome": "D%d" % j, "lon": 1000.0 + j, "lat": 0.0} for j in range(120)]
+    D = co._matriz_osrm_cd(cand, dest, "http://x")
+    assert D is not None and len(D) == 3 and all(len(r) == 120 for r in D)
+    assert D[2][50] == (1000.0 + 50) - 2.0             # reassemblado certo
+    assert all(s == 3 for (s, d) in chamadas)          # origem = candidatos SEMPRE (nunca os destinos)
+    assert sum(d for (s, d) in chamadas) == 120        # cobre todos os destinos exatamente uma vez
+
 def test_matriz_calcular_estimado():
     # [PARIDADE-WEB] Sem OSRM, a matriz vira ESTIMATIVA rodoviária (linha reta × sinuosidade), como o web;
     # simetria e diâmetro continuam válidos. estimar=False recupera a linha reta pura (modo 'geodesico').

@@ -7,8 +7,9 @@ os pares — base para planejar alocação entre múltiplos centros ("qual par �
 
 Distância por padrão ESTIMADA (modo 'estimado'): linha reta (haversine, offline) corrigida pelo fator
 de sinuosidade do web (geo.distancia) — PARIDADE com a aplicação web, que nunca reporta a reta crua.
-Com motor OSRM local/externo (--osrm) refina para distância RODOVIÁRIA real via /table (matriz completa
-numa só chamada, melhor-esforço). `--geodesico` força a linha reta pura (modo 'geodesico'). Entrega
+Com motor OSRM local/externo (--osrm) refina para distância RODOVIÁRIA real via /table, FATIADO em blocos
+e paralelo (respeita o teto de coords do OSRM — matrizes grandes não falham nem caem no geodésico;
+melhor-esforço). `--geodesico` força a linha reta pura (modo 'geodesico'). Entrega
 dict + texto + HTML (heatmap da matriz + KPIs) + Excel. Puro/defensivo (numpy + stdlib): nunca levanta."""
 from __future__ import annotations
 
@@ -80,17 +81,30 @@ def _resolver_ponto(tok, reg):
         return {"ok": False, "consulta": str(tok), "detalhe": "erro"}
 
 
-def _matriz_osrm(lons, lats, url, timeout=25):
-    """Matriz RODOVIÁRIA completa (km) via OSRM /table (uma chamada). None em falha. Respeita
-    OPENROTAS_NO_NET. Nunca levanta."""
-    import os as _os
-    if _os.environ.get("OPENROTAS_NO_NET") or not url:
-        return None
+# OSRM /table limita o nº de coordenadas por chamada (max-table-size ~100) e a URL tem limite de
+# tamanho — então matrizes grandes DEVEM ser fatiadas em blocos, senão a chamada falha e TODA a matriz
+# cai no geodésico. _MAX_COORDS é o teto de coords por chamada (src+dst); _OSRM_WORKERS paraleliza os
+# blocos (o motor LOCAL aguenta concorrência — extrai desempenho sem estourar o público).
+_MAX_COORDS = 90
+_OSRM_WORKERS = 6
+
+
+def _osrm_table_bloco(pts_src, pts_dst, url, timeout=25):
+    """Submatriz RODOVIÁRIA (km) src×dst via OSRM /table com sources/destinations (uma chamada). Cada
+    célula é km ou None (par sem rota). None (a submatriz toda) em falha. pts_* = [(lon,lat),...].
+    Nunca levanta."""
     try:
         import json
         import urllib.request
-        coords = ";".join("%s,%s" % (lo, la) for lo, la in zip(lons, lats))
-        full = "%s/table/v1/driving/%s?annotations=distance" % (url.rstrip("/"), coords)
+        allpts = list(pts_src) + list(pts_dst)
+        ns, nd = len(pts_src), len(pts_dst)
+        if ns == 0 or nd == 0:
+            return None
+        coords = ";".join("%s,%s" % (lo, la) for lo, la in allpts)
+        src_idx = ";".join(str(i) for i in range(ns))
+        dst_idx = ";".join(str(ns + j) for j in range(nd))
+        full = ("%s/table/v1/driving/%s?annotations=distance&sources=%s&destinations=%s"
+                % (url.rstrip("/"), coords, src_idx, dst_idx))
         req = urllib.request.Request(full, headers={"User-Agent": "OpenRotas-Desktop"})
         with urllib.request.urlopen(req, timeout=timeout) as r:
             d = json.loads(r.read().decode("utf-8", "replace"))
@@ -98,8 +112,55 @@ def _matriz_osrm(lons, lats, url, timeout=25):
             return None
         return [[(v / 1000.0 if v is not None else None) for v in linha] for linha in d["distances"]]
     except Exception:
-        logger.info("[MATRIZ] OSRM /table indisponível; usando geodésico.", exc_info=True)
+        logger.info("[MATRIZ] OSRM /table (bloco) indisponível.", exc_info=True)
         return None
+
+
+def _osrm_table_fatiado(src_pts, dst_pts, url, timeout=25, max_coords=_MAX_COORDS):
+    """Matriz RODOVIÁRIA src×dst (km) via OSRM /table, FATIADA em blocos (≤ max_coords coords por
+    chamada) e paralelizada. Reassembla a matriz completa, preservando None por célula (par sem rota).
+    None só em falha TOTAL (nenhum bloco respondeu). Respeita OPENROTAS_NO_NET. Nunca levanta. É o que
+    permite usar o OSRM real em estudos GRANDES (muitos destinos), em vez de cair no geodésico."""
+    import os as _os
+    if _os.environ.get("OPENROTAS_NO_NET") or not url:
+        return None
+    ns, nd = len(src_pts), len(dst_pts)
+    if ns == 0 or nd == 0:
+        return None
+    b = max(1, int(max_coords) // 2)                 # ≤ b src + ≤ b dst por chamada
+    blocos = [(i0, j0) for i0 in range(0, ns, b) for j0 in range(0, nd, b)]
+    out = [[None] * nd for _ in range(ns)]
+    algum = False
+
+    def _rodar(ij):
+        i0, j0 = ij
+        return ij, _osrm_table_bloco(src_pts[i0:i0 + b], dst_pts[j0:j0 + b], url, timeout)
+    try:
+        if len(blocos) == 1:
+            resultados = [_rodar(blocos[0])]
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(_OSRM_WORKERS, len(blocos))) as ex:
+                resultados = list(ex.map(_rodar, blocos))
+    except Exception:
+        # fallback serial se o pool falhar por qualquer motivo
+        resultados = [_rodar(ij) for ij in blocos]
+    for (i0, j0), sub in resultados:
+        if sub is None:
+            continue
+        algum = True
+        for ii in range(len(sub)):
+            _lin = sub[ii]
+            for jj in range(len(_lin)):
+                out[i0 + ii][j0 + jj] = _lin[jj]
+    return out if algum else None
+
+
+def _matriz_osrm(lons, lats, url, timeout=25):
+    """Matriz RODOVIÁRIA NxN completa (km) via OSRM /table, fatiada/paralela quando há muitos pontos.
+    None em falha total; None por célula sem rota. Respeita OPENROTAS_NO_NET. Nunca levanta."""
+    pts = list(zip(lons, lats))
+    return _osrm_table_fatiado(pts, pts, url, timeout=timeout)
 
 
 def calcular(locais, usar_osrm=None, osrm_url=None, reg=None, estimar: bool = True) -> dict:
