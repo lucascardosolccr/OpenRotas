@@ -485,6 +485,10 @@ class _App:
     def _thread_status_motor(self):
         try:
             st = prov.status_motor_rotas()
+            try:
+                st["_provedores"] = prov.status_provedores()   # paridade com a web (Google + motores)
+            except Exception:
+                st["_provedores"] = None
         except Exception as e:
             st = {"local_no_ar": False, "detalhe": "falha ao testar: %s" % e}
         self.fila.put(("motor_status", st))
@@ -668,6 +672,15 @@ class _App:
                     _fmodo = (dado or {}).get("ferramentas_modo")
                     if _fmodo:
                         _txt += "\nAnálises usam: %s" % _fmodo
+                    # Veredito de paridade com a web (o Google é o fator decisivo): ajuda o usuário a
+                    # entender/agir quando o resultado difere do web.
+                    _pv = (dado or {}).get("_provedores") or {}
+                    _par = _pv.get("paridade_web")
+                    if _par:
+                        _rot = {"completa": "igual à web (Google ativo)",
+                                "parcial": "pode diferir da web (sem Google)",
+                                "estimado": "estimado (sem Google e sem OSRM local)"}.get(_par, _par)
+                        _txt += "\nParidade com a web: %s" % _rot
                     self.estado_motor.config(text=_txt, foreground=("#1a7f4b" if _noar else "#9a6700"))
                 elif tipo == "update_status":
                     d = dado or {}
