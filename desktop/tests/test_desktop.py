@@ -2518,6 +2518,66 @@ def test_osrm_cache_de_blocos_reusa(monkeypatch):
     matriz_od._osrm_table_fatiado([(1.0, 2.0)], [(7.0, 8.0)], "http://c", max_coords=90)
     assert sum(chamadas) == 2
 
+def test_osrm_progresso_callback(monkeypatch):
+    # [BARRA DE PROGRESSO] _osrm_table_fatiado reporta progresso(feitos, total) por bloco concluído —
+    # alimenta a barra da UI em estudos grandes. Total constante, chega ao fim, 1 evento por bloco.
+    from geo import matriz_od
+    def _fake_bloco(pts_src, pts_dst, url, timeout=25):
+        return [[1.0 for _ in pts_dst] for _ in pts_src]
+    monkeypatch.setattr(matriz_od, "_osrm_table_bloco", _fake_bloco)
+    eventos = []
+    src = [(float(i), 0.0) for i in range(5)]
+    dst = [(0.0, float(j)) for j in range(130)]        # força vários blocos
+    matriz_od._osrm_table_fatiado(src, dst, "http://p", max_coords=90,
+                                  progresso=lambda f, t: eventos.append((f, t)))
+    assert eventos                                      # progresso foi chamado
+    total = eventos[-1][1]
+    assert total >= 2 and all(t == total for (f, t) in eventos)   # total constante
+    assert max(f for (f, t) in eventos) == total       # chega ao fim
+    assert len(eventos) == total                        # um evento por bloco
+
+def test_osrm_cache_persiste_em_disco(tmp_path, monkeypatch):
+    # [CACHE EM DISCO] O cache sobrevive à sessão: grava em JSON e, numa nova sessão (memória zerada),
+    # recarrega do disco — o 1º estudo das mesmas sedes não re-consulta o OSRM.
+    from geo import matriz_od
+    monkeypatch.setattr(matriz_od, "_cache_disco_path", lambda: tmp_path / "c.json")
+    monkeypatch.delenv("OPENROTAS_SEM_CACHE_DISCO", raising=False)   # permite gravar (no tmp)
+    matriz_od._CACHE_DISCO_CARREGADO = False
+    matriz_od.limpar_cache_osrm()
+    chamadas = []
+    def _fake_bloco(pts_src, pts_dst, url, timeout=25):
+        chamadas.append(1)
+        return [[7.0 for _ in pts_dst] for _ in pts_src]
+    monkeypatch.setattr(matriz_od, "_osrm_table_bloco", _fake_bloco)
+    src = [(1.0, 2.0)]
+    dst = [(3.0, 4.0)]
+    matriz_od._osrm_table_fatiado(src, dst, "http://d", max_coords=90)
+    matriz_od.salvar_cache_osrm(force=True)
+    assert (tmp_path / "c.json").exists()
+    # simula NOVA sessão: zera só a memória (NÃO apaga o disco) e força recarregar
+    with matriz_od._OSRM_BLOCO_LOCK:
+        matriz_od._OSRM_BLOCO_CACHE.clear()
+    matriz_od._CACHE_DISCO_CARREGADO = False
+    chamadas.clear()
+    r = matriz_od._osrm_table_fatiado(src, dst, "http://d", max_coords=90)
+    assert r == [[7.0]]
+    assert sum(chamadas) == 0                            # veio 100% do disco (nova sessão)
+
+def test_osrm_estatisticas_cache(tmp_path, monkeypatch):
+    # [--status-roteamento] estatisticas_cache() reporta nº de blocos cacheados e os tetos aprendidos.
+    from geo import matriz_od
+    monkeypatch.setattr(matriz_od, "_cache_disco_path", lambda: tmp_path / "c.json")
+    matriz_od._CACHE_DISCO_CARREGADO = True             # não recarrega disco (usa a memória do teste)
+    matriz_od.limpar_cache_osrm()
+    matriz_od._CACHE_DISCO_CARREGADO = True
+    def _fake_bloco(pts_src, pts_dst, url, timeout=25):
+        return [[2.0 for _ in pts_dst] for _ in pts_src]
+    monkeypatch.setattr(matriz_od, "_osrm_table_bloco", _fake_bloco)
+    matriz_od._osrm_table_fatiado([(1.0, 1.0)], [(2.0, 2.0)], "http://s", max_coords=90)
+    matriz_od._registrar_toobig("http://s", 50)
+    e = matriz_od.estatisticas_cache()
+    assert e["blocos"] >= 1 and e["tetos"].get("http://s") == 50 and e.get("arquivo")
+
 def test_matriz_calcular_estimado():
     # [PARIDADE-WEB] Sem OSRM, a matriz vira ESTIMATIVA rodoviária (linha reta × sinuosidade), como o web;
     # simetria e diâmetro continuam válidos. estimar=False recupera a linha reta pura (modo 'geodesico').
@@ -3041,7 +3101,8 @@ def test_centro_osrm_celula_sem_rota_cai_na_estimativa(monkeypatch):
     from geo import dossie_rota as dr, centro_otimo as co
     monkeypatch.setattr(dr, "osrm_ativo", lambda *a, **k: "http://localhost:5000")
     # _matriz_osrm_cd dublado: 2 candidatos × 2 destinos; um par (cand0→dest1) sem rota (None).
-    monkeypatch.setattr(co, "_matriz_osrm_cd", lambda cand, dest, url: [[100.0, None], [120.0, 90.0]])
+    monkeypatch.setattr(co, "_matriz_osrm_cd",
+                        lambda cand, dest, url, **k: [[100.0, None], [120.0, 90.0]])
     r = co.calcular("Manaus/AM;Belém/PA", destinos="Santarém/PA;Macapá/AP")
     assert r["ok"] and r["modo"] == "rodoviario-parcial"       # real onde há + estimativa na célula sem rota
     c0 = next(c for c in r["candidatos"] if c["distancias"][0] == 100.0)  # usou o OSRM real (100)

@@ -423,9 +423,16 @@ class _App:
     def _analise(self, label, func):
         self._set_status("Gerando %s…" % label)
 
+        def _prog(feitos, total):
+            # chamado das threads do OSRM — marshala p/ a UI pela fila (thread-safe)
+            try:
+                self.fila.put(("analise_progresso", {"label": label, "feitos": feitos, "total": total}))
+            except Exception:
+                pass
+
         def _t():
             try:
-                cam = func()
+                cam = func(_prog)
             except Exception:
                 cam = None
             self.fila.put(("analise_fim", {"label": label, "caminho": cam}))
@@ -436,7 +443,7 @@ class _App:
         o = simpledialog.askstring("Isócronas de alcance", "Origem (Cidade/UF ou lon,lat):",
                                    initialvalue="Brasília/DF", parent=self.root)
         if o:
-            self._analise("Isócronas", lambda oo=o: prov.gerar_isocronas(oo))
+            self._analise("Isócronas", lambda prog, oo=o: prov.gerar_isocronas(oo))
 
     def _on_matriz(self):
         from tkinter import simpledialog
@@ -444,7 +451,7 @@ class _App:
                                    initialvalue="São Paulo/SP;Rio de Janeiro/RJ;Brasília/DF",
                                    parent=self.root)
         if s:
-            self._analise("Matriz O↔D", lambda ss=s: prov.gerar_matriz_od(ss))
+            self._analise("Matriz O↔D", lambda prog, ss=s: prov.gerar_matriz_od(ss, progresso=prog))
 
     def _on_centro(self):
         from tkinter import simpledialog
@@ -462,7 +469,8 @@ class _App:
                                      "Quantos centros de apoio (hubs)? 1 = um único centro:",
                                      initialvalue=1, minvalue=1, maxvalue=50, parent=self.root)
         self._analise("Centro Ótimo",
-                      lambda c=cand, d=(dest or None), k=kk: prov.gerar_centro_otimo(c, destinos=d, k=k))
+                      lambda prog, c=cand, d=(dest or None), k=kk:
+                      prov.gerar_centro_otimo(c, destinos=d, k=k, progresso=prog))
 
     def _on_comparar(self):
         from tkinter import simpledialog
@@ -473,7 +481,7 @@ class _App:
         if s:
             rotas = [p.strip() for p in s.split("||") if p.strip()]
             self._analise("Comparação de Rotas",
-                          lambda rr=rotas: (prov.comparar_rotas(rr) or {}).get("html"))
+                          lambda prog, rr=rotas: (prov.comparar_rotas(rr) or {}).get("html"))
 
     def _on_testar_motor(self):
         try:
@@ -729,6 +737,14 @@ class _App:
                     self._set_status("Integridade: %s" % (dado or {}).get("detalhe", "?"),
                                      "#1a7f4b" if _ok else "#9a6700")
                     self._atualizar_inventario()
+                elif tipo == "analise_progresso":
+                    _d = dado or {}
+                    _tot = _d.get("total") or 0
+                    _fei = _d.get("feitos") or 0
+                    if _tot:
+                        _pct = int(100 * _fei / _tot) if _tot else 0
+                        self._set_status("Gerando %s… roteando %d/%d blocos (%d%%)"
+                                         % (_d.get("label", "análise"), _fei, _tot, _pct))
                 elif tipo == "analise_fim":
                     _cam = (dado or {}).get("caminho")
                     _lbl = (dado or {}).get("label", "Análise")

@@ -65,7 +65,7 @@ def _resolver_lista(entrada, reg):
 
 
 def calcular(candidatos, destinos=None, usar_osrm=None, osrm_url=None, reg=None,
-             estimar: bool = True) -> dict:
+             estimar: bool = True, progresso=None) -> dict:
     """Melhor candidato por distância TOTAL e por PIOR CASO até os destinos. Devolve
     {ok, candidatos:[{nome,uf,lon,lat,soma_km,max_km,media_km,ambiguo,ufs_alt}], destinos:[...],
     melhor_soma, melhor_max, modo, nao_resolvidos_candidatos, nao_resolvidos_destinos, nota}.
@@ -101,7 +101,7 @@ def calcular(candidatos, destinos=None, usar_osrm=None, osrm_url=None, reg=None,
         fluv_c = [bool(c.get("acesso_fluvial")) for c in cand]
         fluv_d = [bool(d.get("acesso_fluvial")) for d in dest]
         _use_osrm, _url_osrm = _dr.resolver_osrm(usar_osrm, osrm_url)
-        rod = _matriz_osrm_cd(cand, dest, _url_osrm) if _use_osrm else None
+        rod = _matriz_osrm_cd(cand, dest, _url_osrm, progresso=progresso) if _use_osrm else None
         linhas, modo = _combinar_osrm(reta, rod, fluv_c, fluv_d, estimar)
         out = []
         for i, c in enumerate(cand):
@@ -202,18 +202,19 @@ def _combinar_osrm(reta, rod, fluv_c, fluv_d, estimar):
     return out, modo
 
 
-def _matriz_osrm_cd(cand, dest, url):
+def _matriz_osrm_cd(cand, dest, url, progresso=None):
     """Matriz RODOVIÁRIA candidato×destino via OSRM /table, FATIADA só na dimensão certa (candidatos ×
     bloco de destinos por chamada) e paralela. Antes mandava candidatos+destinos num /table NxN único:
     acima de ~100 coords o OSRM recusava e a matriz INTEIRA caía no geodésico — num estudo nacional
     (~5570 destinos) o OSRM real nunca era usado. Agora consulta só cand×dest em blocos, então o lote
-    nacional roda com distância rodoviária real. None em falha/sem rede TOTAL; preserva células None
-    (par sem rota: ilha/fluvial) p/ o chamador completar com a estimativa. Nunca levanta."""
+    nacional roda com distância rodoviária real. `progresso(feitos, total)` acompanha os blocos. None em
+    falha/sem rede TOTAL; preserva células None (par sem rota: ilha/fluvial) p/ o chamador completar com
+    a estimativa. Nunca levanta."""
     try:
         from geo import matriz_od
         src_pts = [(p["lon"], p["lat"]) for p in cand]
         dst_pts = [(p["lon"], p["lat"]) for p in dest]
-        sub = matriz_od._osrm_table_fatiado(src_pts, dst_pts, url)
+        sub = matriz_od._osrm_table_fatiado(src_pts, dst_pts, url, progresso=progresso)
         if sub is None:
             return None
         nc, nd = len(cand), len(dest)
@@ -302,7 +303,7 @@ def _avisos_texto(r: dict, L: list) -> None:
 #  minimiza a soma (p-mediana) ou o pior caso (p-centro). Exato por enumeração
 #  quando viável (C pequeno), guloso (aproximação declarada) caso contrário.
 # ----------------------------------------------------------------------------
-def _dist_cd(cand, dest, usar_osrm, osrm_url, estimar: bool = True):
+def _dist_cd(cand, dest, usar_osrm, osrm_url, estimar: bool = True, progresso=None):
     """Matriz candidato×destino (km) como list[C][D] + modo. OSRM local (AUTO/forçado), estimativa
     rodoviária (sinuosidade, padrão sem OSRM) ou geodésico (estimar=False). Nunca levanta."""
     import numpy as np
@@ -314,7 +315,7 @@ def _dist_cd(cand, dest, usar_osrm, osrm_url, estimar: bool = True):
     fluv_c = [bool(c.get("acesso_fluvial")) for c in cand]
     fluv_d = [bool(d.get("acesso_fluvial")) for d in dest]
     _use_osrm, _url_osrm = _dr.resolver_osrm(usar_osrm, osrm_url)
-    rod = _matriz_osrm_cd(cand, dest, _url_osrm) if _use_osrm else None
+    rod = _matriz_osrm_cd(cand, dest, _url_osrm, progresso=progresso) if _use_osrm else None
     return _combinar_osrm(reta, rod, fluv_c, fluv_d, estimar)   # OSRM onde houver; estimativa onde faltar
 
 
@@ -411,7 +412,7 @@ def _montar_solucao(S, cand, dest, D):
 
 
 def calcular_k(candidatos, destinos=None, k: int = 2, usar_osrm=None, osrm_url=None, reg=None,
-               estimar: bool = True) -> dict:
+               estimar: bool = True, progresso=None) -> dict:
     """Escolhe k hubs (dentre os candidatos) atendendo cada destino pelo hub mais próximo. Devolve
     {ok, k, modo, metodo('exato'|'guloso'), candidatos, destinos, solucao_soma, solucao_max,
     nao_resolvidos_*}. solucao_soma minimiza a SOMA (p-mediana); solucao_max minimiza o PIOR CASO
@@ -437,7 +438,7 @@ def calcular_k(candidatos, destinos=None, k: int = 2, usar_osrm=None, osrm_url=N
             base["detalhe"] = "k deve ser >= 1"
             return base
         k = min(k, C)   # não há como escolher mais hubs do que candidatos disponíveis
-        D, modo = _dist_cd(cand, dest, usar_osrm, osrm_url, estimar=estimar)
+        D, modo = _dist_cd(cand, dest, usar_osrm, osrm_url, estimar=estimar, progresso=progresso)
         from math import comb
         exato = (C <= 22 and comb(C, k) <= 50000)
         metodo = "exato" if exato else "guloso"

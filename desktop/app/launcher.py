@@ -789,6 +789,21 @@ def main() -> int:
                               % _ver)
                 except Exception:
                     pass
+                # Desempenho do /table: teto de coords detectado por servidor + tamanho do cache em disco.
+                try:
+                    from geo import matriz_od as _mo
+                    _ec = _mo.estatisticas_cache()
+                    _tetos = _ec.get("tetos") or {}
+                    if _tetos:
+                        print("  Teto OSRM /table detectado: %s"
+                              % ", ".join("%s=%d coords" % (u or "(local)", t) for u, t in _tetos.items()))
+                    else:
+                        print("  Teto OSRM /table: padrão (%d coords/chamada; aprende sozinho se o "
+                              "servidor recusar)" % _mo._MAX_COORDS)
+                    print("  Cache de blocos /table: %d bloco(s) em disco (reaproveitados entre estudos)"
+                          % int(_ec.get("blocos") or 0))
+                except Exception:
+                    pass
                 print("  %s" % _pv.get("detalhe", ""))
             except Exception:
                 pass

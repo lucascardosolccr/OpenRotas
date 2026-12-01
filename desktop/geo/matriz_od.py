@@ -101,22 +101,132 @@ _OSRM_MAX_LOCK = _threading.Lock()
 # /table bem-sucedido por (url, coords arredondadas src, coords arredondadas dst). Entre estudos (e entre
 # candidatos que compartilham destinos), reaproveita sem re-consultar o OSRM. Só sucessos são cacheados
 # (falha de rede/TooBig nunca). Limitado para não crescer sem fim. limpar_cache_osrm() zera tudo.
+# [PERSISTÊNCIA] O cache (+ tetos aprendidos) é gravado em disco (user_data/cache/osrm_table_cache.json),
+# então o 1º estudo após reabrir o app já aproveita o que foi roteado antes. Carrega sob demanda, grava
+# com debounce + no fim do processo (atexit). OPENROTAS_SEM_CACHE_DISCO=1 desliga a gravação (testes).
 _OSRM_BLOCO_CACHE = {}
 _OSRM_BLOCO_CACHE_MAX = 4000
 _OSRM_BLOCO_LOCK = _threading.Lock()
+_CACHE_DISCO_CARREGADO = False
+_CACHE_SUJO = 0                       # blocos novos desde o último salvamento
+_CACHE_DISCO_MIN_SALVAR = 16         # só grava disco após acumular esse tanto (evita I/O por bloco)
+_CACHE_DISCO_ULT_SALVO = 0.0
 
 
 def _url_norm(url) -> str:
     return (url or "").rstrip("/")
 
 
+def _cache_disco_path():
+    """Caminho do cache /table em disco (persistente entre sessões). None se indisponível."""
+    try:
+        import desktop_config as _dc
+        p = _dc.user_data_dir() / "cache" / "osrm_table_cache.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        return p
+    except Exception:
+        return None
+
+
+def _carregar_cache_disco():
+    """Carrega (uma vez) o cache de blocos e os tetos aprendidos do disco para a memória. Defensivo."""
+    global _CACHE_DISCO_CARREGADO
+    if _CACHE_DISCO_CARREGADO:
+        return
+    _CACHE_DISCO_CARREGADO = True
+    try:
+        import json
+        p = _cache_disco_path()
+        if not p or not p.exists():
+            return
+        d = json.loads(p.read_text(encoding="utf-8"))
+        if int(d.get("v", 0)) != 1:
+            return
+        with _OSRM_MAX_LOCK:
+            for u, t in (d.get("tetos") or {}).items():
+                try:
+                    _OSRM_MAX_APRENDIDO[u] = int(t)
+                except Exception:
+                    pass
+        with _OSRM_BLOCO_LOCK:
+            for e in (d.get("entradas") or []):
+                try:
+                    u = e["u"]
+                    s = tuple((round(float(a), 5), round(float(b), 5)) for a, b in e["s"])
+                    ds = tuple((round(float(a), 5), round(float(b), 5)) for a, b in e["d"])
+                    m = [[(float(v) if v is not None else None) for v in row] for row in e["m"]]
+                    _OSRM_BLOCO_CACHE[(u, s, ds)] = m
+                    if len(_OSRM_BLOCO_CACHE) >= _OSRM_BLOCO_CACHE_MAX:
+                        break
+                except Exception:
+                    continue
+    except Exception:
+        logger.info("[MATRIZ] cache /table em disco ilegível; ignorando.", exc_info=True)
+
+
+def salvar_cache_osrm(force=False):
+    """Grava o cache de blocos + tetos aprendidos no disco (escrita atômica). Debounced: só grava se há
+    novidade suficiente e passou tempo bastante, salvo force=True. OPENROTAS_SEM_CACHE_DISCO desliga.
+    Nunca levanta."""
+    global _CACHE_SUJO, _CACHE_DISCO_ULT_SALVO
+    try:
+        import os as _os
+        if _os.environ.get("OPENROTAS_SEM_CACHE_DISCO"):
+            return
+        import time as _time
+        if not force:
+            if _CACHE_SUJO < _CACHE_DISCO_MIN_SALVAR or (_time.time() - _CACHE_DISCO_ULT_SALVO) < 20:
+                return
+        p = _cache_disco_path()
+        if not p:
+            return
+        import json
+        with _OSRM_BLOCO_LOCK:
+            itens = list(_OSRM_BLOCO_CACHE.items())[-_OSRM_BLOCO_CACHE_MAX:]
+        with _OSRM_MAX_LOCK:
+            tetos = dict(_OSRM_MAX_APRENDIDO)
+        entradas = [{"u": u, "s": [list(x) for x in s], "d": [list(x) for x in ds], "m": m}
+                    for (u, s, ds), m in itens]
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"v": 1, "tetos": tetos, "entradas": entradas}, ensure_ascii=False),
+                       encoding="utf-8")
+        tmp.replace(p)                                 # troca atômica
+        _CACHE_SUJO = 0
+        _CACHE_DISCO_ULT_SALVO = _time.time()
+    except Exception:
+        logger.info("[MATRIZ] não consegui salvar o cache /table em disco.", exc_info=True)
+
+
+def estatisticas_cache() -> dict:
+    """Diagnóstico (p/ --status-roteamento): {blocos, tetos:{url:teto}, arquivo}. Carrega o disco antes."""
+    _carregar_cache_disco()
+    with _OSRM_BLOCO_LOCK:
+        n = len(_OSRM_BLOCO_CACHE)
+    with _OSRM_MAX_LOCK:
+        tetos = dict(_OSRM_MAX_APRENDIDO)
+    p = _cache_disco_path()
+    return {"blocos": n, "tetos": tetos, "arquivo": str(p) if p else None}
+
+
 def limpar_cache_osrm():
-    """Zera o cache de blocos /table e os tetos aprendidos. Útil se o grafo OSRM for reconstruído na
-    mesma sessão (processo longo do desktop) — evita servir distância de um grafo antigo."""
+    """Zera o cache de blocos /table e os tetos aprendidos (memória E disco). Útil se o grafo OSRM for
+    reconstruído na mesma sessão (processo longo do desktop) — evita servir distância de um grafo antigo."""
+    global _CACHE_SUJO
     with _OSRM_BLOCO_LOCK:
         _OSRM_BLOCO_CACHE.clear()
     with _OSRM_MAX_LOCK:
         _OSRM_MAX_APRENDIDO.clear()
+    _CACHE_SUJO = 0
+    try:
+        p = _cache_disco_path()
+        if p and p.exists():
+            p.unlink()
+    except Exception:
+        pass
+
+
+import atexit as _atexit
+_atexit.register(lambda: salvar_cache_osrm(force=True))
 
 
 def _max_coords_efetivo(url, pedido=None) -> int:
@@ -207,6 +317,8 @@ def _chave_bloco(pts_src, pts_dst, url):
 def _bloco_cacheado(pts_src, pts_dst, url, timeout=25):
     """_osrm_table_bloco com cache por coords. Reaproveita blocos já roteados (entre estudos / entre
     candidatos com destinos em comum). Só cacheia sucesso. Cópia defensiva na entrada e na saída."""
+    global _CACHE_SUJO
+    _carregar_cache_disco()                            # traz o cache do disco na 1ª vez
     chave = None
     try:
         chave = _chave_bloco(pts_src, pts_dst, url)
@@ -223,29 +335,43 @@ def _bloco_cacheado(pts_src, pts_dst, url, timeout=25):
                 if len(_OSRM_BLOCO_CACHE) >= _OSRM_BLOCO_CACHE_MAX:
                     _OSRM_BLOCO_CACHE.pop(next(iter(_OSRM_BLOCO_CACHE)))   # FIFO aproximado
                 _OSRM_BLOCO_CACHE[chave] = [list(r) for r in sub]
+                _CACHE_SUJO += 1
         except Exception:
             pass
     return sub
 
 
-def _fatiar_uma_vez(src_pts, dst_pts, url, timeout, max_coords):
+def _fatiar_uma_vez(src_pts, dst_pts, url, timeout, max_coords, progresso=None):
     """Uma passada: fatia src×dst em blocos ≤ max_coords e roda (paralelo). Reassembla preservando None
-    por célula. None só em falha TOTAL. Usa o cache de blocos."""
+    por célula. None só em falha TOTAL. Usa o cache de blocos. `progresso(feitos, total)` é chamado a
+    cada bloco concluído (thread-safe) — alimenta a barra de progresso da UI."""
     ns, nd = len(src_pts), len(dst_pts)
     b = max(1, int(max_coords) // 2)                 # ≤ b src + ≤ b dst por chamada
     blocos = [(i0, j0) for i0 in range(0, ns, b) for j0 in range(0, nd, b)]
+    total = len(blocos)
     out = [[None] * nd for _ in range(ns)]
     algum = False
+    _trava = _threading.Lock()
+    _feitos = [0]
 
     def _rodar(ij):
         i0, j0 = ij
-        return ij, _bloco_cacheado(src_pts[i0:i0 + b], dst_pts[j0:j0 + b], url, timeout)
+        r = _bloco_cacheado(src_pts[i0:i0 + b], dst_pts[j0:j0 + b], url, timeout)
+        if progresso is not None:
+            try:
+                with _trava:
+                    _feitos[0] += 1
+                    f = _feitos[0]
+                progresso(f, total)
+            except Exception:
+                pass
+        return ij, r
     try:
-        if len(blocos) == 1:
+        if total == 1:
             resultados = [_rodar(blocos[0])]
         else:
             from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=min(_OSRM_WORKERS, len(blocos))) as ex:
+            with ThreadPoolExecutor(max_workers=min(_OSRM_WORKERS, total)) as ex:
                 resultados = list(ex.map(_rodar, blocos))
     except Exception:
         resultados = [_rodar(ij) for ij in blocos]   # fallback serial se o pool falhar
@@ -260,34 +386,41 @@ def _fatiar_uma_vez(src_pts, dst_pts, url, timeout, max_coords):
     return out if algum else None
 
 
-def _osrm_table_fatiado(src_pts, dst_pts, url, timeout=25, max_coords=_MAX_COORDS):
+def _osrm_table_fatiado(src_pts, dst_pts, url, timeout=25, max_coords=_MAX_COORDS, progresso=None):
     """Matriz RODOVIÁRIA src×dst (km) via OSRM /table, FATIADA em blocos e paralelizada, com teto
     AUTOCONFIGURÁVEL: se o servidor responder TooBig, aprende o teto real e re-fatia com ele. Reassembla
-    preservando None por célula (par sem rota). None só em falha TOTAL (rede). Respeita OPENROTAS_NO_NET.
-    Nunca levanta. É o que permite usar o OSRM real em estudos GRANDES, em vez de cair no geodésico."""
+    preservando None por célula (par sem rota). None só em falha TOTAL (rede). `progresso(feitos, total)`
+    acompanha os blocos. Respeita OPENROTAS_NO_NET. Nunca levanta. É o que permite usar o OSRM real em
+    estudos GRANDES, em vez de cair no geodésico."""
     import os as _os
     if _os.environ.get("OPENROTAS_NO_NET") or not url:
         return None
     ns, nd = len(src_pts), len(dst_pts)
     if ns == 0 or nd == 0:
         return None
+    res = None
     for _tent in range(5):
         mc = _max_coords_efetivo(url, max_coords)
-        res = _fatiar_uma_vez(src_pts, dst_pts, url, timeout, mc)
+        res = _fatiar_uma_vez(src_pts, dst_pts, url, timeout, mc, progresso)
         if _max_coords_efetivo(url, max_coords) < mc:
             continue                                 # TooBig aprendido → re-fatia com teto menor
-        return res                                   # matriz (ok/parcial) ou None (falha de rede)
-    return _fatiar_uma_vez(src_pts, dst_pts, url, timeout, _max_coords_efetivo(url, max_coords))
+        break                                        # matriz (ok/parcial) ou None (falha de rede)
+    else:
+        res = _fatiar_uma_vez(src_pts, dst_pts, url, timeout,
+                              _max_coords_efetivo(url, max_coords), progresso)
+    salvar_cache_osrm()                              # persiste o que foi roteado (debounced)
+    return res
 
 
-def _matriz_osrm(lons, lats, url, timeout=25):
+def _matriz_osrm(lons, lats, url, timeout=25, progresso=None):
     """Matriz RODOVIÁRIA NxN completa (km) via OSRM /table, fatiada/paralela/cacheada quando há muitos
     pontos. None em falha total; None por célula sem rota. Respeita OPENROTAS_NO_NET. Nunca levanta."""
     pts = list(zip(lons, lats))
-    return _osrm_table_fatiado(pts, pts, url, timeout=timeout)
+    return _osrm_table_fatiado(pts, pts, url, timeout=timeout, progresso=progresso)
 
 
-def calcular(locais, usar_osrm=None, osrm_url=None, reg=None, estimar: bool = True) -> dict:
+def calcular(locais, usar_osrm=None, osrm_url=None, reg=None, estimar: bool = True,
+             progresso=None) -> dict:
     """Matriz NxN de distâncias entre `locais` (lista ou 'A;B;C'). Devolve {ok, pontos, matriz,
     modo, resumo:{par_distante, par_proximo, media_km, diametro_km}, nota}. Nunca levanta.
 
@@ -327,7 +460,7 @@ def calcular(locais, usar_osrm=None, osrm_url=None, reg=None, estimar: bool = Tr
         _use_osrm, _url_osrm = _dr.resolver_osrm(usar_osrm, osrm_url)
         osrm_fill = [[False] * n for _ in range(n)]
         if _use_osrm:
-            rod = _matriz_osrm(lons, lats, _url_osrm)
+            rod = _matriz_osrm(lons, lats, _url_osrm, progresso=progresso)
             if rod is not None:
                 for i in range(n):
                     for j in range(n):
