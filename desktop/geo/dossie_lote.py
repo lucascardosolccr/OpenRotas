@@ -200,6 +200,49 @@ def _narrativa_lote(agg) -> str:
     return " ".join(partes)
 
 
+def _gravar_excel_lote(destino, linhas, agg) -> None:
+    """Grava o Excel consolidado (Resumo Executivo + Rotas) em `destino`. Levanta em falha de I/O
+    (quem chama trata o fallback). Separado p/ permitir regravar num nome alternativo se o alvo travar."""
+    import pandas as pd
+    with pd.ExcelWriter(str(destino), engine="openpyxl") as xw:
+        # Aba 1: RESUMO EXECUTIVO (agregado + narrativa) — leitura rápida antes do detalhe.
+        _rotulos = [
+            ("Rotas processadas", agg["total"]), ("Com sucesso", agg["ok"]), ("Com erro", agg["erros"]),
+            ("No corredor de balsa/travessia", agg["n_balsa"]),
+            ("Acesso fluvial/isolado (REGIC)", agg["n_fluvial"]),
+            ("Destinos de dor ALTA", agg["n_dor_alta"]),
+            ("Distância viária média (km)", agg["dist_media"]),
+            ("Distância viária máxima (km)", agg["dist_max"]),
+            ("Dor logística média (0-100)", agg["dor_media"]),
+            ("Dor logística máxima (0-100)", agg["dor_max"]),
+            ("Destino mais difícil", agg["pior_destino"]),
+            ("UF em mais corredores", ("%s (%d)" % (agg["uf_top"], agg["uf_top_n"])) if agg["uf_top"] else ""),
+        ]
+        pd.DataFrame(_rotulos, columns=["Indicador", "Valor"]).to_excel(
+            xw, sheet_name="Resumo Executivo", index=False)
+        pd.DataFrame({"Leitura executiva": [_narrativa_lote(agg)]}).to_excel(
+            xw, sheet_name="Resumo Executivo", index=False, startrow=len(_rotulos) + 2)
+        # Aba 2: detalhe por rota.
+        pd.DataFrame(linhas).to_excel(xw, sheet_name="Rotas", index=False)
+
+
+def _gravar_com_fallback(caminho_out, linhas, agg):
+    """Grava o Excel; se o destino estiver TRAVADO (típico: aberto no Excel no Windows → PermissionError),
+    regrava num nome alternativo com timestamp p/ NÃO perder o lote inteiro. Devolve o Path gravado."""
+    caminho_out = Path(caminho_out)
+    caminho_out.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _gravar_excel_lote(caminho_out, linhas, agg)
+        return caminho_out
+    except (PermissionError, OSError):
+        import time
+        alt = caminho_out.with_name("%s_%s%s" % (caminho_out.stem, time.strftime("%Y%m%d_%H%M%S"),
+                                                 caminho_out.suffix))
+        logger.warning("[LOTE] destino travado (%s); gravando em %s.", caminho_out.name, alt.name)
+        _gravar_excel_lote(alt, linhas, agg)
+        return alt
+
+
 def processar_lote(caminho_in, caminho_out=None, folga_km: float = 3.0, usar_osrm=None,
                    progresso=None) -> dict:
     """Processa todos os pares e grava o Excel consolidado. {ok, linhas, erros, saida}. Não levanta.
@@ -234,32 +277,10 @@ def processar_lote(caminho_in, caminho_out=None, folga_km: float = 3.0, usar_osr
             erros += 1
             linhas.append({"origem": origem, "destino": destino, "erro": "falha no processamento"})
     try:
-        import pandas as pd
         if caminho_out is None:
             caminho_out = Path(caminho_in).with_name("dossies_lote.xlsx")
-        caminho_out = Path(caminho_out)
-        caminho_out.parent.mkdir(parents=True, exist_ok=True)
         agg = _agregar_lote(linhas)
-        with pd.ExcelWriter(str(caminho_out), engine="openpyxl") as xw:
-            # Aba 1: RESUMO EXECUTIVO (agregado + narrativa) — leitura rápida antes do detalhe.
-            _rotulos = [
-                ("Rotas processadas", agg["total"]), ("Com sucesso", agg["ok"]), ("Com erro", agg["erros"]),
-                ("No corredor de balsa/travessia", agg["n_balsa"]),
-                ("Acesso fluvial/isolado (REGIC)", agg["n_fluvial"]),
-                ("Destinos de dor ALTA", agg["n_dor_alta"]),
-                ("Distância viária média (km)", agg["dist_media"]),
-                ("Distância viária máxima (km)", agg["dist_max"]),
-                ("Dor logística média (0-100)", agg["dor_media"]),
-                ("Dor logística máxima (0-100)", agg["dor_max"]),
-                ("Destino mais difícil", agg["pior_destino"]),
-                ("UF em mais corredores", ("%s (%d)" % (agg["uf_top"], agg["uf_top_n"])) if agg["uf_top"] else ""),
-            ]
-            pd.DataFrame(_rotulos, columns=["Indicador", "Valor"]).to_excel(
-                xw, sheet_name="Resumo Executivo", index=False)
-            pd.DataFrame({"Leitura executiva": [_narrativa_lote(agg)]}).to_excel(
-                xw, sheet_name="Resumo Executivo", index=False, startrow=len(_rotulos) + 2)
-            # Aba 2: detalhe por rota.
-            pd.DataFrame(linhas).to_excel(xw, sheet_name="Rotas", index=False)
+        caminho_out = _gravar_com_fallback(caminho_out, linhas, agg)   # tolera alvo travado (Excel aberto)
         return {"ok": True, "linhas": len(linhas), "erros": erros, "saida": str(caminho_out),
                 "resumo": agg}
     except Exception:

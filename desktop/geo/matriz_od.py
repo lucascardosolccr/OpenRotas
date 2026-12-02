@@ -276,25 +276,34 @@ def _osrm_table_bloco(pts_src, pts_dst, url, timeout=25):
         ns, nd = len(pts_src), len(pts_dst)
         if ns == 0 or nd == 0:
             return None
-        coords = ";".join("%s,%s" % (lo, la) for lo, la in allpts)
+        # Arredonda p/ 5 casas (~1 m): encurta a URL E casa EXATAMENTE com a chave de cache (que também
+        # arredonda a 5), então o que é roteado e o que é memorizado são o mesmo ponto.
+        coords = ";".join("%.5f,%.5f" % (float(lo), float(la)) for lo, la in allpts)
         src_idx = ";".join(str(i) for i in range(ns))
         dst_idx = ";".join(str(ns + j) for j in range(nd))
         full = ("%s/table/v1/driving/%s?annotations=distance&sources=%s&destinations=%s"
                 % (_url_norm(url), coords, src_idx, dst_idx))
-        req = urllib.request.Request(full, headers={"User-Agent": "OpenRotas-Desktop"})
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                corpo = r.read().decode("utf-8", "replace")
-        except urllib.error.HTTPError as he:                 # OSRM manda 400 em TooBig
-            corpo = ""
+        corpo = None
+        for _att in range(2):                                # 1 retry em falha TRANSITÓRIA de rede
             try:
-                corpo = he.read().decode("utf-8", "replace")
-            except Exception:
+                req = urllib.request.Request(full, headers={"User-Agent": "OpenRotas-Desktop"})
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    corpo = r.read().decode("utf-8", "replace")
+                break
+            except urllib.error.HTTPError as he:             # OSRM manda 400 em TooBig — não adianta repetir
                 corpo = ""
-            if "toobig" in corpo.lower() or he.code == 400:
-                m = re.search(r"maximum[^0-9]*(\d+)", corpo, re.I) or re.search(r"(\d{2,})", corpo)
-                _registrar_toobig(url, int(m.group(1)) if m else None)
-            return None
+                try:
+                    corpo = he.read().decode("utf-8", "replace")
+                except Exception:
+                    corpo = ""
+                if "toobig" in corpo.lower() or he.code == 400:
+                    m = re.search(r"maximum[^0-9]*(\d+)", corpo, re.I) or re.search(r"(\d{2,})", corpo)
+                    _registrar_toobig(url, int(m.group(1)) if m else None)
+                return None
+            except Exception:                                # reset/timeout sob carga (local): tenta +1x
+                if _att == 0:
+                    continue
+                raise
         d = json.loads(corpo)
         if str(d.get("code")) != "Ok" or not d.get("distances"):
             if "toobig" in corpo.lower():                    # alguns servidores respondem 200+code

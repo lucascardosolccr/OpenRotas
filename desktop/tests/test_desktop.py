@@ -1029,6 +1029,26 @@ def test_dossie_lote_progresso(monkeypatch, tmp_path):
     assert [e["feito"] for e in eventos] == [1, 2] and eventos[0]["total"] == 2
     assert r["linhas"] == 2                       # 2 pares processados (grava depende de openpyxl)
 
+def test_lote_grava_com_fallback_arquivo_travado(tmp_path, monkeypatch):
+    # [ROBUSTEZ] Se o .xlsx de saída está aberto no Excel (PermissionError no Windows), o lote NÃO é
+    # perdido: grava num nome alternativo com timestamp.
+    import sys as _sys, pathlib as _pl
+    _sys.path.insert(0, str(_pl.Path(__file__).resolve().parents[1]))
+    from geo import dossie_lote as dl
+    vistos = []
+    estado = {"n": 0}
+    def _fake_gravar(destino, linhas, agg):
+        from pathlib import Path as _P
+        estado["n"] += 1
+        vistos.append(_P(destino).name)
+        if estado["n"] == 1:
+            raise PermissionError("arquivo aberto no Excel")   # 1ª tentativa: alvo travado
+    monkeypatch.setattr(dl, "_gravar_excel_lote", _fake_gravar)
+    out = dl._gravar_com_fallback(tmp_path / "dossies_lote.xlsx", [{"x": 1}], {"total": 1})
+    assert out.name != "dossies_lote.xlsx"                      # usou nome alternativo
+    assert out.name.startswith("dossies_lote_") and out.suffix == ".xlsx"
+    assert estado["n"] == 2 and vistos[0] == "dossies_lote.xlsx"   # tentou o original, depois o alt
+
 def test_prov_processar_dossie_lote_grava_em_exports(monkeypatch, tmp_path):
     import sys as _sys, pathlib as _pl
     _sys.path.insert(0, str(_pl.Path(__file__).resolve().parents[1]))
@@ -2577,6 +2597,51 @@ def test_osrm_estatisticas_cache(tmp_path, monkeypatch):
     matriz_od._registrar_toobig("http://s", 50)
     e = matriz_od.estatisticas_cache()
     assert e["blocos"] >= 1 and e["tetos"].get("http://s") == 50 and e.get("arquivo")
+
+def test_osrm_bloco_retry_em_falha_transitoria(monkeypatch):
+    # [ROBUSTEZ] Uma falha transitória de rede (reset/timeout sob carga no OSRM local) NÃO pode derrubar
+    # o bloco inteiro p/ a estimativa — _osrm_table_bloco tenta mais uma vez antes de desistir.
+    import json as _json
+    import urllib.request
+    import urllib.error
+    from geo import matriz_od
+    chamadas = []
+    class _Resp:
+        def __init__(self, body):
+            self._b = body.encode("utf-8")
+        def read(self):
+            return self._b
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+    def _fake_urlopen(req, timeout=25):
+        chamadas.append(1)
+        if len(chamadas) == 1:
+            raise urllib.error.URLError("connection reset")      # 1ª: falha transitória
+        return _Resp(_json.dumps({"code": "Ok", "distances": [[0.0, 1000.0]]}))
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    sub = matriz_od._osrm_table_bloco([(1.0, 2.0)], [(1.0, 2.0), (3.0, 4.0)], "http://r")
+    assert sub == [[0.0, 1.0]]            # metros/1000 = km; recuperou no retry
+    assert sum(chamadas) == 2             # tentou 2x
+
+def test_osrm_bloco_toobig_nao_retenta(monkeypatch):
+    # [TooBig] HTTP 400 (TooBig) não deve ser repetido — aprende o teto e desiste na hora.
+    import io
+    import urllib.request
+    import urllib.error
+    from geo import matriz_od
+    matriz_od.limpar_cache_osrm()
+    chamadas = []
+    def _fake_urlopen(req, timeout=25):
+        chamadas.append(1)
+        raise urllib.error.HTTPError("http://t", 400, "Bad Request", {},
+                                     io.BytesIO(b'{"code":"TooBig","message":"exceeds maximum (50)"}'))
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    sub = matriz_od._osrm_table_bloco([(1.0, 2.0)], [(3.0, 4.0)], "http://t")
+    assert sub is None
+    assert sum(chamadas) == 1             # NÃO repetiu (TooBig não melhora com retry)
+    assert matriz_od._max_coords_efetivo("http://t", 90) == 50   # aprendeu o teto do servidor
 
 def test_matriz_calcular_estimado():
     # [PARIDADE-WEB] Sem OSRM, a matriz vira ESTIMATIVA rodoviária (linha reta × sinuosidade), como o web;
